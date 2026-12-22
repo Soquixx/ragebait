@@ -1,59 +1,50 @@
 import Phaser from 'phaser';
-import {
-  unlockAudio,
-  sfxPickup,
-  sfxHit,
-  sfxWin,
-  sfxLose,
-  sfxTick,
-  sfxChest,
-  sfxPowerup,
-  sfxScore,
-  sfxTrap,
-  sfxBoss,
-  sfxCharge,
-  sfxDash,
-  sfxBossHit,
-  sfxBossDown,
-  sfxShot,
-  sfxBlock,
-} from '../audio.js';
+import { unlockAudio, sfxPickup, sfxHit, sfxLose, sfxCombo, sfxTrap } from '../audio.js';
 import { requestDirector, clampConfig, FALLBACK_CONFIG } from '../director.js';
+import { dateStamp, dailySeed, bestKey, readBest, writeBest } from '../daily.js';
 
 const W = 1600;
 const H = 1100;
 const VIEW_W = 960;
 const VIEW_H = 600;
 const BORDER = 48;
-const PLAYER_SPEED = 250;
-const SPEED_BOOST = 1.4;
-const ROUND_TIME = 60;
-const BOSS_OVERTIME = 20;
-const CRYSTAL_COUNT = 3;
-const REINFORCE_BASE_MS = 24000;
-const MAX_HEALTH = 3;
-const MAX_HEARTS_CAP = 5;
-const CHASER_SPEED = 125;
-const ZIGZAG_SPEED = 235;
-const MAX_EXTRA_ENEMIES = 7;
-const BOSS_CHASE_SPEED = 85;
-const BOSS_CHARGE_SPEED = 430;
-const BOSS_SHOT_SPEED = 225;
-const BOSS_HP = 100;
-const BOSS_SLAM_DAMAGE = 25;
-const BEST_KEY = 'ragebait-best-score';
-const STUDY_ITEMS = ['Chapter 4', 'Formula sheet', 'Unit 2 notes'];
-const ENEMY_NAMES = [
-  { name: 'Reels', color: '#ff8fa3' },
-  { name: 'Group chat (47 unread)', color: '#ffd166' },
-  { name: 'Notification', color: '#66f6ff' },
-  { name: 'Just 5 more mins', color: '#ffe14d' },
-];
-const COMBO_WINDOW = 4000;
-const BAIT_RESPAWN_MS = 6000;
-const HUD_H = 64;
-
+const PLAYER_SPEED = 285;
 const SPAWN = { x: 800, y: 950 };
+const HUD_H = 64;
+const MAX_COMBO = 5;
+const MAX_ENEMIES = 10;
+const NOTIFY_RADIUS = 140;
+const PICKUP_INTERVAL_MS = 1300;
+const MAX_PICKUPS = 4;
+const ESCAPE_FACTOR = 0.96; // distraction top speed as a fraction of player speed
+
+const STUDY_ITEMS = ['Chapter 4', 'Formula sheet', 'Unit 2 notes', 'Lecture 7', 'Flashcards', 'Past paper'];
+
+// Fakes look like study items. The label is the tell. Suffixes get subtler as the run goes on.
+const FAKE_RULES = [
+  (label, t) => (t < 14 ? `${label} (YouTube summary)` : `${label} (2 min)`),
+  (label, t) => (t < 14 ? `${label} — FREE PDF` : `${label} (AI recap)`),
+  (label, t) => (t < 10 ? 'FREE DOUBLE POINTS' : `${label} (TL;DR)`),
+  (label, t) => (t < 20 ? `${label} (short version)` : `${label} (clip)`),
+];
+
+const REELS = { name: 'Reels', texture: 'chaser', color: '#ff8fa3', speed: 126, ping: false };
+const GROUP_CHAT = { name: 'Group chat (47 unread)', texture: 'zigzag', color: '#ffd166', speed: 112, ping: false };
+const NOTIFICATION = { name: 'Notification', texture: 'chaser', color: '#66f6ff', speed: 100, ping: true };
+const ENEMY_TYPES = [REELS, GROUP_CHAT, NOTIFICATION];
+
+const CHAOS_POPUPS = [
+  'Someone is typing…',
+  '47 unread',
+  'Just 5 more mins',
+  '+1 like',
+  'New video (3 min)',
+  'Your friends are online',
+  'Trending: #ragebait',
+  'One more episode',
+  'Low battery 4%',
+  'Reply to this?',
+];
 
 const OBSTACLES = [
   { x: 330, y: 280, w: 220, h: 56 },
@@ -70,6 +61,7 @@ const OBSTACLES = [
 
 const FONT = '"Trebuchet MS", Verdana, Arial, sans-serif';
 const SEED_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const RULE_TEXT = 'Grab study items. Touch anything else and you die.';
 
 export default class GameScene extends Phaser.Scene {
   constructor() {
@@ -84,50 +76,51 @@ export default class GameScene extends Phaser.Scene {
 
   create(data) {
     // One seeded RNG per run. ?seed=CODE replays the same run.
+    // A Daily Challenge run uses a seed built from today's date, so every player gets the same layout.
     const params = new URLSearchParams(window.location.search);
-    this.seed = (params.get('seed') || this.makeSeed()).toUpperCase().slice(0, 12);
+    const urlSeed = params.get('seed');
+    this.mode = data && data.mode === 'daily' ? 'daily' : 'normal';
+    this.dayStamp = (data && data.dayStamp) || dateStamp();
+    if (urlSeed) this.seed = urlSeed.toUpperCase().slice(0, 12);
+    else if (this.mode === 'daily') this.seed = (data && data.seed) || dailySeed(this.dayStamp);
+    else this.seed = this.makeSeed();
     this.rng = new Phaser.Math.RandomDataGenerator([this.seed]);
 
-    // Difficulty for this run comes from the run director (or the fallback).
-    const cfg = clampConfig(data && data.config);
+    // Difficulty comes from the run director (or the fallback). Daily runs use one fixed config.
+    const cfg = clampConfig(this.mode === 'daily' ? FALLBACK_CONFIG : data && data.config);
     this.director = cfg;
     this.aiSource = cfg.ai_source;
     this.enemySpeedMul = cfg.enemy_speed;
-    this.chestCount = cfg.chest_count;
-    this.reinforceEvery = Math.round(REINFORCE_BASE_MS / cfg.spawn_rate);
-    this.reinforceTimer = this.reinforceEvery;
+    this.spawnRate = cfg.spawn_rate;
 
-    // Run stats for the director summary.
-    this.damageTaken = 0;
-    this.chestsOpened = 0;
-    this.baitTaken = 0;
-    this.bait = null;
-    this.baitRespawnAt = 0;
-    this.totalTime = ROUND_TIME;
-    this.nextConfig = null;
-    this.runToken = (this.runToken || 0) + 1;
-
+    // Run state
     this.finished = false;
+    this.finishedAt = 0;
+    this.restarting = false;
+    this.runToken = (this.runToken || 0) + 1;
+    this.nextConfig = null;
     this.score = 0;
-    this.health = MAX_HEALTH;
-    this.collected = 0;
-    this.timeLeft = ROUND_TIME;
-    this.lastTickSecond = Math.ceil(ROUND_TIME);
-    this.invulnUntil = 0;
-    this.knockbackUntil = 0;
-    this.speedUntil = 0;
-    this.shieldUntil = 0;
+    this.comboMult = 1;
+    this.bestMult = 1;
+    this.fakeTaken = 0;
+    this.elapsedMs = 0;
+    this.speedScale = 1;
+    this.invertUntil = 0;
+    this.invertedVisual = false;
+    this.killedBy = 'a distraction';
+    this.closestApproach = Infinity;
+    this.closestName = '';
+    this.spawnedPickups = 0;
+    this.pendingNotification = true;
+    this.touchTarget = null;
+    this.best = this.loadBest();
+
+    this.reinforceTimer = 2600;
+    this.pickupTimer = 700;
+    this.chaosTimer = 600;
+    this.shakeTimer = 1500;
     this.glows = [];
     this.labels = [];
-    this.combo = 0;
-    this.comboUntil = 0;
-    this.bestCombo = 0;
-    this.enemyNameIndex = 0;
-    this.chasers = [];
-    this.zigzags = [];
-    this.boss = null;
-    this.bossAimLine = null;
-    this.best = this.loadBest();
 
     this.physics.world.setBounds(0, 0, W, H);
     this.cameras.main.setBounds(0, 0, W, H);
@@ -140,50 +133,32 @@ export default class GameScene extends Phaser.Scene {
     this.buildWalls();
     this.buildBursts();
 
-    // Player
+    // Player: one life.
     this.player = this.physics.add.image(SPAWN.x, SPAWN.y, 'player').setDepth(20);
     this.player.body.setSize(34, 40, true);
     this.player.setCollideWorldBounds(true);
     this.physics.add.collider(this.player, this.walls);
     this.addGlow('glow-blue', this.player, 0, 2, 1.15, 0.6, 4);
 
-    // Shield ring, shown only when the shield power-up is active.
-    this.shieldRing = this.add
-      .image(this.player.x, this.player.y, 'glow-cyan')
-      .setBlendMode(Phaser.BlendModes.ADD)
-      .setScale(1.7)
-      .setAlpha(0.55)
-      .setDepth(5)
-      .setVisible(false);
-
     // Groups
-    this.crystals = this.physics.add.group({ allowGravity: false, immovable: true });
-    this.chests = this.physics.add.group({ allowGravity: false, immovable: true });
-    this.baits = this.physics.add.group({ allowGravity: false, immovable: true });
+    this.pickups = this.physics.add.group({ allowGravity: false, immovable: true });
     this.enemies = this.physics.add.group({ allowGravity: false });
-    this.bossShots = this.physics.add.group({ allowGravity: false });
 
-    // Placement order uses the seeded RNG: study items, chests, bait, then enemies.
-    this.spawnCrystals();
-    this.spawnChests();
-    this.spawnBait();
-    this.spawnEnemies();
+    // Placement order uses the seeded RNG: study items, then distractions.
+    for (let i = 0; i < 3; i++) this.addPickup(false);
+    this.spawnedPickups = 3;
+    this.spawnEnemy(REELS, 560);
+    this.spawnEnemy(GROUP_CHAT, 560);
 
-    this.physics.add.overlap(this.player, this.crystals, (p, crystal) => this.onCollect(crystal));
-    this.physics.add.overlap(this.player, this.chests, (p, chest) => this.openChest(chest));
-    this.physics.add.overlap(this.player, this.baits, (p, bait) => this.onBait(bait));
-    this.physics.add.overlap(this.player, this.enemies, (p, enemy) => this.onPlayerHit(enemy));
-    this.physics.add.overlap(this.player, this.bossShots, (p, shot) => {
-      if (this.onPlayerHit(shot)) shot.destroy();
-    });
+    this.physics.add.overlap(this.player, this.pickups, (p, item) => this.onPickup(item));
+    this.physics.add.overlap(this.player, this.enemies, (p, e) => this.onTouchEnemy(e));
     this.physics.add.collider(this.enemies, this.walls);
-    this.physics.add.collider(this.bossShots, this.walls, (shot) => shot.destroy());
 
     // Camera follows smoothly
     this.cameras.main.startFollow(this.player, true, 0.08, 0.08);
     this.cameras.main.setRoundPixels(true);
 
-    // Input
+    // Keyboard input
     this.cursors = this.input.keyboard.createCursorKeys();
     this.wasd = this.input.keyboard.addKeys({
       up: Phaser.Input.Keyboard.KeyCodes.W,
@@ -193,28 +168,51 @@ export default class GameScene extends Phaser.Scene {
     });
     this.input.keyboard.on('keydown', unlockAudio);
     this.input.keyboard.on('keydown-R', () => {
-      if (this.finished) this.scene.restart({ config: this.nextConfig || FALLBACK_CONFIG });
+      if (this.finished) this.restartRun();
     });
-    this.input.on('pointerdown', unlockAudio);
+
+    // Pointer / touch: hold or drag to move toward the finger. Tap anywhere to restart after a run.
+    this.input.on('pointerdown', (pointer) => {
+      unlockAudio();
+      if (this.finished) {
+        if (this.time.now - this.finishedAt >= 200) this.restartRun();
+        return;
+      }
+      const wp = this.cameras.main.getWorldPoint(pointer.x, pointer.y);
+      this.touchTarget = { x: wp.x, y: wp.y, id: pointer.id };
+    });
+    this.input.on('pointermove', (pointer) => {
+      if (this.finished || !this.touchTarget || pointer.id !== this.touchTarget.id || !pointer.isDown) return;
+      const wp = this.cameras.main.getWorldPoint(pointer.x, pointer.y);
+      this.touchTarget.x = wp.x;
+      this.touchTarget.y = wp.y;
+    });
+    this.input.on('pointerup', (pointer) => {
+      if (this.touchTarget && pointer.id === this.touchTarget.id) this.touchTarget = null;
+    });
 
     this.buildHud();
     this.updateHud();
+    this.showRunBanner();
+  }
+
+  // Instant restart. Daily runs replay the same daily seed. Normal runs use the Director plan.
+  restartRun() {
+    if (this.restarting) return;
+    this.restarting = true;
+    if (this.mode === 'daily') {
+      this.scene.restart({ mode: 'daily', seed: this.seed, dayStamp: this.dayStamp, config: FALLBACK_CONFIG });
+    } else {
+      this.scene.restart({ config: this.nextConfig || FALLBACK_CONFIG });
+    }
   }
 
   loadBest() {
-    try {
-      return parseInt(window.localStorage.getItem(BEST_KEY) || '0', 10) || 0;
-    } catch (e) {
-      return 0;
-    }
+    return readBest(bestKey(this.mode, this.dayStamp));
   }
 
   saveBest(value) {
-    try {
-      window.localStorage.setItem(BEST_KEY, String(value));
-    } catch (e) {
-      // Storage can be blocked. The game still runs.
-    }
+    writeBest(bestKey(this.mode, this.dayStamp), value);
   }
 
   buildWalls() {
@@ -238,9 +236,6 @@ export default class GameScene extends Phaser.Scene {
       wall.setStrokeStyle(3, 0x7462ff, 0.95).setDepth(10);
       this.walls.add(wall);
 
-      // Inner detail, purely visual.
-      const detail = this.add.rectangle(r.x, r.y, r.w - 16, r.h - 16, 0x000000, 0);
-      detail.setStrokeStyle(2, 0x44368f, 0.8).setDepth(10);
       if (r.w >= r.h) {
         this.add.rectangle(r.x, r.y, Math.min(24, r.w - 30), 6, 0x8d7bff, 0.7).setDepth(11);
       } else {
@@ -262,7 +257,6 @@ export default class GameScene extends Phaser.Scene {
     this.burstCyan = this.add.particles(0, 0, 'spark', { ...base, tint: 0x66f6ff, lifespan: { min: 350, max: 750 }, speed: { min: 80, max: 320 } }).setDepth(70);
     this.burstRed = this.add.particles(0, 0, 'spark', { ...base, tint: 0xff4d6d }).setDepth(70);
     this.burstGold = this.add.particles(0, 0, 'spark', { ...base, tint: 0xffd166, lifespan: { min: 400, max: 900 }, speed: { min: 100, max: 380 } }).setDepth(70);
-    this.burstPurple = this.add.particles(0, 0, 'spark', { ...base, tint: 0xb388ff }).setDepth(70);
   }
 
   addGlow(texture, target, ox, oy, scale, alpha, depth) {
@@ -311,8 +305,7 @@ export default class GameScene extends Phaser.Scene {
     return t;
   }
 
-  // World labels for study items, distractions and bait. They follow their target and disappear with it.
-  addLabel(target, msg, color, oy = -44, size = 15) {
+  addLabel(target, msg, color, oy = -44, size = 16) {
     const t = this.add
       .text(target.x, target.y + oy, msg, {
         fontFamily: FONT,
@@ -340,32 +333,75 @@ export default class GameScene extends Phaser.Scene {
     this.labels = kept;
   }
 
-  nextEnemyName() {
-    const entry = ENEMY_NAMES[this.enemyNameIndex % ENEMY_NAMES.length];
-    this.enemyNameIndex += 1;
-    return entry;
+  flashBanner(text, color, y = 150, holdMs = 1500, size = 34) {
+    const banner = this.add
+      .text(VIEW_W / 2, y, text, { fontFamily: FONT, fontSize: `${size}px`, fontStyle: 'bold', color })
+      .setOrigin(0.5)
+      .setScrollFactor(0)
+      .setDepth(130)
+      .setAlpha(0);
+    banner.setStroke('#0b0819', 6);
+    banner.setShadow(0, 0, color, 18, true, true);
+    this.tweens.add({ targets: banner, alpha: 1, scale: { from: 1.3, to: 1 }, duration: 220, ease: 'Back.easeOut' });
+    this.tweens.add({ targets: banner, alpha: 0, delay: holdMs, duration: 380, onComplete: () => banner.destroy() });
   }
 
-  // Quick pickups in a row build a combo and pay bonus score.
-  addCombo(x, y) {
-    const now = this.time.now;
-    this.combo = now <= this.comboUntil ? this.combo + 1 : 1;
-    this.comboUntil = now + COMBO_WINDOW;
-    if (this.combo > this.bestCombo) this.bestCombo = this.combo;
-    if (this.combo >= 2) {
-      const bonus = 100 * (this.combo - 1);
-      this.score += bonus;
-      this.floatText(x, y - 82, `COMBO ×${this.combo}!  +${bonus}`, '#ffd166', 28, true);
-      sfxScore();
-      return bonus;
-    }
-    return 0;
+  // Director banner at the start of every run.
+  showRunBanner() {
+    const source = this.aiSource === 'groq' ? 'LIVE AI (GROQ)' : 'FALLBACK';
+    const head =
+      this.mode === 'daily'
+        ? `DAILY CHALLENGE  ·  SEED ${this.seed}  ·  SAME LAYOUT FOR EVERYONE`
+        : `RUN DIRECTOR  ·  ${source}`;
+    const strip = this.add.rectangle(VIEW_W / 2, 128, 780, 56, 0x070514, 0.86).setScrollFactor(0).setDepth(128).setAlpha(0);
+    const line1 = this.add
+      .text(VIEW_W / 2, 113, head, { fontFamily: FONT, fontSize: '15px', fontStyle: 'bold', color: '#8f88c7' })
+      .setOrigin(0.5)
+      .setScrollFactor(0)
+      .setDepth(129)
+      .setAlpha(0);
+    const line2 = this.add
+      .text(VIEW_W / 2, 136, `“${this.director.taunt}”`, {
+        fontFamily: FONT,
+        fontSize: '16px',
+        fontStyle: 'bold italic',
+        color: '#ffb3c0',
+      })
+      .setOrigin(0.5)
+      .setScrollFactor(0)
+      .setDepth(129)
+      .setAlpha(0);
+    const items = [strip, line1, line2];
+    this.tweens.add({ targets: items, alpha: 1, duration: 260 });
+    this.tweens.add({ targets: items, alpha: 0, delay: 2400, duration: 420, onComplete: () => items.forEach((o) => o.destroy()) });
   }
 
-  breakCombo(x, y) {
-    if (this.combo >= 2) this.floatText(x, y - 82, 'COMBO BROKEN', '#ff4d6d', 24, true);
-    this.combo = 0;
-    this.comboUntil = 0;
+  // Small harmless popups that fill the screen as the run goes on.
+  spawnChaosPopup(text = null, color = null) {
+    const msg = text || this.rng.pick(CHAOS_POPUPS);
+    const col = color || this.rng.pick(['#ffb3c0', '#ffd166', '#a6fbff', '#ffffff']);
+    const t = this.add
+      .text(this.rng.between(100, VIEW_W - 100), this.rng.between(100, VIEW_H - 70), msg, {
+        fontFamily: FONT,
+        fontSize: '15px',
+        fontStyle: 'bold',
+        color: col,
+        backgroundColor: '#120d2c',
+        padding: { x: 6, y: 3 },
+      })
+      .setOrigin(0.5)
+      .setScrollFactor(0)
+      .setDepth(60)
+      .setAlpha(0.85)
+      .setAngle(this.rng.realInRange(-4, 4));
+    this.tweens.add({
+      targets: t,
+      alpha: 0,
+      y: t.y - 36,
+      duration: 1250,
+      ease: 'Sine.easeIn',
+      onComplete: () => t.destroy(),
+    });
   }
 
   // Finds a random point that is inside the arena and not inside or too close to a wall.
@@ -396,321 +432,236 @@ export default class GameScene extends Phaser.Scene {
       }
       if (ok) return { x, y };
     }
-    // Fallback: an open spot near the top center.
     return { x: 800, y: 400 };
   }
 
-  spawnCrystals() {
-    const avoid = [{ x: SPAWN.x, y: SPAWN.y, dist: 220 }];
-    for (let i = 0; i < CRYSTAL_COUNT; i++) {
-      const p = this.pickOpenPoint(avoid, 200, 60);
-      avoid.push({ x: p.x, y: p.y, dist: 200 });
+  // ------------------------------------------------------------------ Pickups
 
-      const crystal = this.physics.add.image(p.x, p.y, 'crystal').setDepth(22);
-      crystal.body.setSize(30, 42, true);
-      crystal.body.setAllowGravity(false);
-      crystal.body.setImmovable(true);
-      crystal.setData('name', STUDY_ITEMS[i % STUDY_ITEMS.length]);
-      this.crystals.add(crystal);
-
-      this.addGlow('glow-cyan', crystal, 0, 0, 1.35, 0.75, 5).pulse = 0.16;
-      this.addLabel(crystal, STUDY_ITEMS[i % STUDY_ITEMS.length], '#a6fbff', -50, 16);
-      this.tweens.add({
-        targets: crystal,
-        y: p.y - 8,
-        duration: 900,
-        yoyo: true,
-        repeat: -1,
-        ease: 'Sine.easeInOut',
-      });
-    }
+  fakeTint(elapsed) {
+    if (elapsed < 10) return 0xff9fc0;
+    if (elapsed < 22) return 0xffc4da;
+    return 0xfff2f8;
   }
 
-  spawnChests() {
-    const avoid = [{ x: SPAWN.x, y: SPAWN.y, dist: 220 }];
-    for (const c of this.crystals.getChildren()) avoid.push({ x: c.x, y: c.y, dist: 150 });
+  addPickup(fake) {
+    const avoid = [{ x: this.player.x, y: this.player.y, dist: 150 }];
+    for (const p of this.pickups.getChildren()) if (p.active) avoid.push({ x: p.x, y: p.y, dist: 130 });
+    const p = this.pickOpenPoint(avoid, 150, 56);
+    const elapsed = this.elapsedMs / 1000;
+    const baseLabel = this.rng.pick(STUDY_ITEMS);
 
-    for (let i = 0; i < this.chestCount; i++) {
-      const p = this.pickOpenPoint(avoid, 180, 60);
-      avoid.push({ x: p.x, y: p.y, dist: 200 });
+    const pickup = this.physics.add.image(p.x, p.y, 'crystal').setDepth(22);
+    pickup.body.setSize(30, 42, true);
+    pickup.body.setAllowGravity(false);
+    pickup.body.setImmovable(true);
 
-      // The outcome is fixed at spawn by the seeded RNG, but stays hidden until it opens.
-      const roll = this.rng.frac();
-      let outcome;
-      if (roll < 0.35) outcome = 'powerup';
-      else if (roll < 0.7) outcome = 'score';
-      else outcome = 'trap';
-      const power = outcome === 'powerup' ? this.rng.pick(['speed', 'shield', 'heart']) : null;
-
-      const chest = this.physics.add.image(p.x, p.y, 'chest').setDepth(19);
-      chest.body.setSize(44, 38, true);
-      chest.body.setAllowGravity(false);
-      chest.body.setImmovable(true);
-      chest.setData('outcome', outcome);
-      chest.setData('power', power);
-      this.chests.add(chest);
-
-      this.addGlow('glow-gold', chest, 0, 2, 1.05, 0.55, 5).pulse = 0.14;
-      this.tweens.add({
-        targets: chest,
-        scaleX: 1.05,
-        scaleY: 0.95,
-        duration: 700,
-        yoyo: true,
-        repeat: -1,
-        ease: 'Sine.easeInOut',
-      });
+    if (fake) {
+      const label = this.rng.pick(FAKE_RULES)(baseLabel, elapsed);
+      pickup.setData('kind', 'fake');
+      pickup.setData('name', label);
+      // Early fakes look clearly different. Late fakes look almost the same as real study items.
+      pickup.setTint(this.fakeTint(elapsed));
+      this.addGlow(elapsed < 10 ? 'glow-gold' : 'glow-cyan', pickup, 0, 0, 1.35, 0.7, 5).pulse = 0.14;
+      this.addLabel(pickup, label, elapsed < 14 ? '#ffb3c0' : '#e6fbff', -50, 16);
+    } else {
+      pickup.setData('kind', 'study');
+      pickup.setData('name', baseLabel);
+      this.addGlow('glow-cyan', pickup, 0, 0, 1.35, 0.75, 5).pulse = 0.16;
+      this.addLabel(pickup, baseLabel, '#a6fbff', -50, 16);
     }
-  }
 
-  spawnBait() {
-    const avoid = [{ x: SPAWN.x, y: SPAWN.y, dist: 260 }];
-    for (const c of this.crystals.getChildren()) if (c.active) avoid.push({ x: c.x, y: c.y, dist: 140 });
-    for (const c of this.chests.getChildren()) if (c.active) avoid.push({ x: c.x, y: c.y, dist: 140 });
-    const p = this.pickOpenPoint(avoid, 200, 60);
-
-    const bait = this.physics.add.image(p.x, p.y, 'bait').setDepth(20);
-    bait.body.setSize(44, 44, true);
-    bait.body.setAllowGravity(false);
-    bait.body.setImmovable(true);
-    this.baits.add(bait);
-    this.bait = bait;
-
-    this.addGlow('glow-gold', bait, 0, 0, 1.7, 0.85, 5).pulse = 0.22;
-    this.addLabel(bait, 'FREE DOUBLE POINTS', '#ffe14d', -46, 17);
+    this.pickups.add(pickup);
     this.tweens.add({
-      targets: bait,
-      scaleX: 1.12,
-      scaleY: 1.12,
-      duration: 520,
+      targets: pickup,
+      y: p.y - 8,
+      duration: 900,
       yoyo: true,
       repeat: -1,
       ease: 'Sine.easeInOut',
     });
   }
 
-  onBait(bait) {
-    if (this.finished || !bait.active) return;
-    const x = bait.x;
-    const y = bait.y;
-    bait.disableBody(true, true);
-    bait.destroy();
-    this.bait = null;
-    this.baitTaken += 1;
-    this.baitRespawnAt = this.time.now + BAIT_RESPAWN_MS;
+  maybeSpawnPickup() {
+    const active = this.pickups.getChildren().filter((p) => p.active);
+    if (active.length >= MAX_PICKUPS) return;
+    const studies = active.filter((p) => p.getData('kind') === 'study').length;
+    const elapsed = this.elapsedMs / 1000;
+    let fake = false;
+    if (studies > 0) {
+      const chance = elapsed < 6 ? 0.12 : Math.min(0.42, 0.14 + elapsed * 0.007);
+      fake = this.rng.frac() < chance;
+    }
+    this.spawnedPickups += 1;
+    this.addPickup(fake);
+  }
 
-    this.breakCombo(x, y);
-    this.cameras.main.shake(360, 0.022);
-    this.cameras.main.flash(150, 255, 45, 80);
-    this.burstPurple.emitParticleAt(x, y, 30);
-    this.burstRed.emitParticleAt(x, y, 20);
-    this.floatText(x, y - 50, 'BAIT! +2 DISTRACTIONS', '#ff4d6d', 28, true);
-    this.floatText(x, y - 84, 'FREE DOUBLE POINTS WAS A LIE', '#ffd166', 17);
-    this.spawnExtraEnemy();
-    this.spawnExtraEnemy();
-    sfxTrap();
+  onPickup(item) {
+    if (this.finished || !item.active) return;
+    const x = item.x;
+    const y = item.y;
+    const kind = item.getData('kind');
+    const name = item.getData('name');
+    item.disableBody(true, true);
+    item.destroy();
+
+    if (kind === 'study') {
+      // Each grab is +1 score and raises the combo multiplier.
+      this.score += 1;
+      this.comboMult = Math.min(MAX_COMBO, this.comboMult + 1);
+      if (this.comboMult > this.bestMult) this.bestMult = this.comboMult;
+      sfxPickup();
+      if (this.comboMult > 1) sfxCombo();
+      this.burstCyan.emitParticleAt(x, y, 18);
+      this.burstGold.emitParticleAt(x, y, 8);
+      this.cameras.main.flash(80, 70, 200, 255);
+      this.floatText(x, y - 46, `+1  ${name}`, '#66f6ff', 24, true);
+      if (this.comboMult > 1) this.floatText(x, y - 82, `COMBO ×${this.comboMult}!`, '#ffd166', 22);
+    } else {
+      // Fake bait: breaks the combo and spawns a swarm.
+      this.fakeTaken += 1;
+      const hadCombo = this.comboMult;
+      this.comboMult = 1;
+      const swarm = 3 + Math.min(2, Math.floor(this.elapsedMs / 15000));
+      this.burstRed.emitParticleAt(x, y, 26);
+      this.burstGold.emitParticleAt(x, y, 12);
+      this.cameras.main.shake(420, 0.03);
+      this.cameras.main.flash(160, 255, 45, 80);
+      this.floatText(x, y - 46, `FAKE!  +${swarm} DISTRACTIONS`, '#ff4d6d', 26, true);
+      if (hadCombo > 1) this.floatText(x, y - 82, 'COMBO BROKEN', '#ff8fa3', 20);
+      for (let i = 0; i < swarm; i++) {
+        const def = this.rng.frac() < 0.25 ? NOTIFICATION : this.rng.pick([REELS, GROUP_CHAT]);
+        this.spawnEnemy(def, 320);
+      }
+      for (let i = 0; i < 5; i++) this.spawnChaosPopup();
+      sfxTrap();
+    }
+
     this.updateHud();
   }
 
-  addChaser(x, y) {
-    const chaser = this.physics.add.image(x, y, 'chaser').setDepth(21);
-    chaser.body.setSize(38, 38, true);
-    chaser.setBounce(1, 1);
-    chaser.setCollideWorldBounds(true);
-    this.enemies.add(chaser);
-    this.chasers.push(chaser);
-    this.addGlow('glow-red', chaser, 0, 2, 1.2, 0.6, 6);
-    this.makeTrail(chaser, 0xff355c, 70, 0.5, 0.8);
-    const tag = this.nextEnemyName();
-    chaser.setData('name', tag.name);
-    this.addLabel(chaser, tag.name, tag.color, -42, 16);
-    return chaser;
-  }
+  // ------------------------------------------------------------------ Distractions
 
-  addZigzag(x, y) {
-    const z = this.physics.add.image(x, y, 'zigzag').setDepth(21);
-    z.body.setSize(34, 34, true);
-    z.setBounce(1, 1);
-    z.setCollideWorldBounds(true);
-    z.zigTimer = 0;
-    z.zigSign = 1;
-    this.enemies.add(z);
-    this.zigzags.push(z);
-    this.addGlow('glow-gold', z, 0, 0, 1.05, 0.55, 6).pulse = 0.12;
-    this.makeTrail(z, 0xffd60a, 45, 0.4, 0.7);
-    const tag = this.nextEnemyName();
-    z.setData('name', tag.name);
-    this.addLabel(z, tag.name, tag.color, -42, 16);
-    return z;
-  }
-
-  spawnEnemies() {
-    const avoid = [];
-    for (const c of this.crystals.getChildren()) avoid.push({ x: c.x, y: c.y, dist: 140 });
-
-    // Chaser
-    const pc = this.pickOpenPoint([{ x: SPAWN.x, y: SPAWN.y, dist: 430 }, ...avoid], 430, 45);
-    this.addChaser(pc.x, pc.y);
-
-    // Zigzaggers
-    for (let i = 0; i < 2; i++) {
-      const pz = this.pickOpenPoint(
-        [{ x: SPAWN.x, y: SPAWN.y, dist: 430 }, { x: pc.x, y: pc.y, dist: 160 }, ...avoid],
-        430,
-        45
-      );
-      this.addZigzag(pz.x, pz.y);
+  spawnEnemy(def, avoidDist) {
+    const p = this.pickOpenPoint([{ x: this.player.x, y: this.player.y, dist: avoidDist }], avoidDist, 46);
+    const e = this.physics.add.image(p.x, p.y, def.texture).setDepth(21);
+    e.body.setSize(34, 34, true);
+    e.setBounce(1, 1);
+    e.setCollideWorldBounds(true);
+    e.setData('def', def);
+    e.setData('nextPingAt', 0);
+    this.enemies.add(e);
+    if (def === NOTIFICATION) {
+      e.setTint(0x66f6ff);
+      this.addGlow('glow-cyan', e, 0, 2, 1.2, 0.55, 6).pulse = 0.14;
+    } else if (def === REELS) {
+      this.addGlow('glow-red', e, 0, 2, 1.2, 0.6, 6);
+    } else {
+      this.addGlow('glow-gold', e, 0, 0, 1.05, 0.55, 6).pulse = 0.12;
     }
+    this.addLabel(e, def.name, def.color, -42, 16);
+    return e;
   }
 
-  countMinions() {
-    return this.chasers.length + this.zigzags.length;
+  countEnemies() {
+    let n = 0;
+    for (const e of this.enemies.getChildren()) if (e.active) n += 1;
+    return n;
   }
 
-  spawnExtraEnemy() {
-    const p = this.pickOpenPoint([{ x: this.player.x, y: this.player.y, dist: 300 }], 300, 45);
-    if (this.rng.frac() < 0.5) return this.addChaser(p.x, p.y);
-    return this.addZigzag(p.x, p.y);
+  triggerPing(e, time) {
+    e.setData('nextPingAt', time + 5000);
+    this.invertUntil = time + 1300;
+    const player = this.player;
+    this.floatText(player.x, player.y - 66, 'NOTIFICATION! CONTROLS FLIPPED!', '#66f6ff', 22, true);
+    this.cameras.main.shake(240, 0.016);
+    this.cameras.main.flash(120, 70, 200, 255);
+    for (let i = 0; i < 3; i++) this.spawnChaosPopup('47 unread', '#66f6ff');
+    sfxCombo();
   }
 
-  makeTrail(target, tint, frequency, alpha, scale) {
-    this.add.particles(0, 0, 'spark', {
-      follow: target,
-      frequency,
-      lifespan: 260,
-      speed: { min: 4, max: 26 },
-      angle: { min: 0, max: 360 },
-      scale: { start: scale, end: 0 },
-      alpha: { start: alpha, end: 0 },
-      tint,
-      blendMode: 'ADD',
-    }).setDepth(6);
+  onTouchEnemy(e) {
+    if (this.finished || !e.active) return;
+    const def = e.getData('def');
+    this.killedBy = def.name;
+    this.endRun();
   }
+
+  // ------------------------------------------------------------------ HUD
 
   buildHud() {
-    // Opaque bar: walls and pickups can never show through the HUD.
     this.add.rectangle(0, 0, VIEW_W, HUD_H, 0x070514, 1).setOrigin(0).setScrollFactor(0).setDepth(110);
     this.add.rectangle(0, HUD_H, VIEW_W, 2, 0x6a58ff, 0.55).setOrigin(0).setScrollFactor(0).setDepth(111);
 
-    this.heartsText = this.add
-      .text(20, 16, '', { fontFamily: FONT, fontSize: '28px', fontStyle: 'bold', color: '#ff4d6d' })
-      .setScrollFactor(0)
-      .setDepth(120);
-    this.crystalsText = this.add
-      .text(205, 20, '', { fontFamily: FONT, fontSize: '21px', fontStyle: 'bold', color: '#66f6ff' })
-      .setScrollFactor(0)
-      .setDepth(120);
-    this.timerText = this.add
-      .text(VIEW_W / 2, 14, '', { fontFamily: FONT, fontSize: '30px', fontStyle: 'bold', color: '#ffffff' })
-      .setOrigin(0.5, 0)
-      .setScrollFactor(0)
-      .setDepth(120);
     this.scoreText = this.add
-      .text(VIEW_W - 20, 10, '', { fontFamily: FONT, fontSize: '20px', fontStyle: 'bold', color: '#ffd166' })
-      .setOrigin(1, 0)
+      .text(20, 12, 'SCORE 0', { fontFamily: FONT, fontSize: '26px', fontStyle: 'bold', color: '#ffd166' })
+      .setOrigin(0, 0)
       .setScrollFactor(0)
       .setDepth(120);
-    this.baitText = this.add
-      .text(VIEW_W - 20, 35, '', { fontFamily: FONT, fontSize: '15px', fontStyle: 'bold', color: '#ff8fa3' })
-      .setOrigin(1, 0)
+    this.comboText = this.add
+      .text(190, 18, 'COMBO ×1', { fontFamily: FONT, fontSize: '20px', fontStyle: 'bold', color: '#b9b3e6' })
+      .setOrigin(0, 0)
       .setScrollFactor(0)
       .setDepth(120);
-
-    // Buff timers, top-left under the HUD bar.
-    this.buffText = this.add
-      .text(24, 74, '', { fontFamily: FONT, fontSize: '17px', fontStyle: 'bold', color: '#ffe14d' })
-      .setScrollFactor(0)
-      .setDepth(120);
-
-    // Boss health bar
-    this.bossLabel = this.add
-      .text(VIEW_W / 2, 68, 'THE DEADLINE', {
-        fontFamily: FONT,
-        fontSize: '16px',
-        fontStyle: 'bold',
-        color: '#ff8fa3',
-      })
+    this.timeText = this.add
+      .text(VIEW_W / 2, 14, 'TIME 0.0', { fontFamily: FONT, fontSize: '26px', fontStyle: 'bold', color: '#ffffff' })
       .setOrigin(0.5, 0)
       .setScrollFactor(0)
-      .setDepth(125)
-      .setVisible(false);
-    this.bossLabel.setShadow(0, 0, '#ff2d55', 10, true, true);
-    this.bossBarBg = this.add
-      .rectangle(VIEW_W / 2, 100, 388, 20, 0x160a12, 0.92)
+      .setDepth(120);
+    this.bestText = this.add
+      .text(VIEW_W - 20, 8, 'BEST 0', { fontFamily: FONT, fontSize: '19px', fontStyle: 'bold', color: '#ffd166' })
+      .setOrigin(1, 0)
       .setScrollFactor(0)
-      .setDepth(124)
-      .setStrokeStyle(2, 0x6b1730, 1)
-      .setVisible(false);
-    this.bossBarFill = this.add
-      .rectangle(VIEW_W / 2 - 190, 100, 380, 12, 0xff3366, 1)
-      .setOrigin(0, 0.5)
+      .setDepth(120);
+    this.fakeText = this.add
+      .text(VIEW_W - 20, 34, 'FAKE BAIT 0', { fontFamily: FONT, fontSize: '14px', fontStyle: 'bold', color: '#ff8fa3' })
+      .setOrigin(1, 0)
       .setScrollFactor(0)
-      .setDepth(125)
-      .setVisible(false);
+      .setDepth(120);
 
-    this.hintText = this.add
-      .text(VIEW_W / 2, VIEW_H - 12, 'WASD / ARROWS to move   ·   Grab 3 study items   ·   Chests and FREE DOUBLE POINTS are bait', {
-        fontFamily: FONT,
-        fontSize: '15px',
-        color: '#b9b3e6',
-      })
-      .setOrigin(0.5, 1)
-      .setAlpha(0.75)
+    this.statusText = this.add
+      .text(VIEW_W / 2, 74, '', { fontFamily: FONT, fontSize: '16px', fontStyle: 'bold', color: '#66f6ff' })
+      .setOrigin(0.5, 0)
       .setScrollFactor(0)
       .setDepth(120);
 
     this.add
-      .text(VIEW_W - 16, VIEW_H - 12, `SEED ${this.seed}`, {
+      .text(VIEW_W / 2, VIEW_H - 10, RULE_TEXT, {
         fontFamily: FONT,
-        fontSize: '13px',
+        fontSize: '16px',
+        fontStyle: 'bold',
+        color: '#d9d4ff',
+      })
+      .setOrigin(0.5, 1)
+      .setAlpha(0.9)
+      .setStroke('#0b0819', 4)
+      .setScrollFactor(0)
+      .setDepth(120);
+
+    this.add
+      .text(VIEW_W - 14, VIEW_H - 8, `SEED ${this.seed}`, {
+        fontFamily: FONT,
+        fontSize: '12px',
         color: '#8f88c7',
       })
       .setOrigin(1, 1)
-      .setAlpha(0.7)
+      .setAlpha(0.65)
       .setScrollFactor(0)
       .setDepth(120);
   }
 
   updateHud(time = this.time.now) {
-    this.heartsText.setText('♥ '.repeat(this.health) + '♡ '.repeat(Math.max(0, MAX_HEALTH - this.health)));
-    this.crystalsText.setText('◆ '.repeat(this.collected) + '◇ '.repeat(CRYSTAL_COUNT - this.collected) + ` ${this.collected}/${CRYSTAL_COUNT}`);
-    const t = Math.max(0, this.timeLeft);
-    this.timerText.setText(`EXAM IN ${t.toFixed(1)}`);
-    this.timerText.setColor(t > 15 ? '#ffffff' : t > 7 ? '#ffd166' : '#ff4d6d');
-    this.scoreText.setText(`SCORE ${this.score}   BEST ${Math.max(this.best, this.score)}`);
-    this.baitText.setText(`BAIT TAKEN ${this.baitTaken}`);
-
-    const parts = [];
-    if (time < this.speedUntil) parts.push(`SPEED ${((this.speedUntil - time) / 1000).toFixed(1)}s`);
-    if (time < this.shieldUntil) parts.push(`SHIELD ${((this.shieldUntil - time) / 1000).toFixed(1)}s`);
-    this.buffText.setText(parts.join('   '));
-    this.buffText.setColor(time < this.shieldUntil ? '#66f6ff' : '#ffe14d');
+    this.scoreText.setText(`SCORE ${this.score}`);
+    const comboColors = ['#b9b3e6', '#ffd166', '#ffb347', '#ff8fa3', '#ff5c7a'];
+    this.comboText.setText(`COMBO ×${this.comboMult}`).setColor(comboColors[this.comboMult - 1] || '#ff5c7a');
+    this.timeText.setText(`TIME ${(this.elapsedMs / 1000).toFixed(1)}`);
+    this.bestText.setText(`BEST ${Math.max(this.best, this.score)}`);
+    this.fakeText.setText(`FAKE BAIT ${this.fakeTaken}`);
+    this.statusText.setText(
+      time < this.invertUntil ? `CONTROLS FLIPPED ${((this.invertUntil - time) / 1000).toFixed(1)}s` : ''
+    );
   }
 
-  updateBossBar() {
-    if (!this.boss) {
-      this.bossLabel.setVisible(false);
-      this.bossBarBg.setVisible(false);
-      this.bossBarFill.setVisible(false);
-      return;
-    }
-    const ratio = Math.max(0, this.boss.hp / this.boss.maxHp);
-    this.bossLabel.setText(`THE DEADLINE   ${this.boss.hp} / ${this.boss.maxHp}`).setVisible(true);
-    this.bossBarBg.setVisible(true);
-    this.bossBarFill.setVisible(true);
-    this.bossBarFill.setDisplaySize(Math.max(1, 380 * ratio), 12);
-    this.bossBarFill.setFillStyle(ratio > 0.5 ? 0xff3366 : ratio > 0.25 ? 0xff8a3d : 0xffd166);
-  }
-
-  applyBuffsVisual() {
-    const now = this.time.now;
-    const shield = now < this.shieldUntil;
-    const speed = now < this.speedUntil;
-    if (shield) this.player.setTint(0x66f6ff);
-    else if (speed) this.player.setTint(0xffe14d);
-    else this.player.clearTint();
-    this.shieldRing.setVisible(shield);
-  }
+  // ------------------------------------------------------------------ Main loop
 
   update(time, delta) {
     this.updateGlows(time);
@@ -718,581 +669,156 @@ export default class GameScene extends Phaser.Scene {
 
     if (this.finished) return;
 
-    // Countdown
-    this.timeLeft -= delta / 1000;
-    const sec = Math.ceil(this.timeLeft);
-    if (sec !== this.lastTickSecond) {
-      this.lastTickSecond = sec;
-      if (sec <= 10 && sec > 0) sfxTick();
-    }
-    if (this.timeLeft <= 0) {
-      this.timeLeft = 0;
-      this.updateHud(time);
-      this.endGame(false, 'time');
-      return;
-    }
-
+    this.elapsedMs += delta;
+    const elapsed = this.elapsedMs / 1000;
+    this.speedScale = 1 + elapsed / 26;
     const player = this.player;
 
-    // Buff expiry
-    if (this.speedUntil && time >= this.speedUntil) {
-      this.speedUntil = 0;
-      this.applyBuffsVisual();
-    }
-    if (this.shieldUntil && time >= this.shieldUntil) {
-      this.shieldUntil = 0;
-      this.applyBuffsVisual();
-    }
-    if (this.shieldRing.visible) {
-      this.shieldRing.setPosition(player.x, player.y);
-      this.shieldRing.setScale(1.7 + 0.1 * Math.sin(time / 120));
+    // Movement: keys or touch target. Notification ping inverts the direction for a moment.
+    const left = this.cursors.left.isDown || this.wasd.left.isDown;
+    const right = this.cursors.right.isDown || this.wasd.right.isDown;
+    const up = this.cursors.up.isDown || this.wasd.up.isDown;
+    const down = this.cursors.down.isDown || this.wasd.down.isDown;
+    const dir = new Phaser.Math.Vector2((right ? 1 : 0) - (left ? 1 : 0), (down ? 1 : 0) - (up ? 1 : 0));
+
+    if (dir.lengthSq() === 0 && this.touchTarget) {
+      const dx = this.touchTarget.x - player.x;
+      const dy = this.touchTarget.y - player.y;
+      if (Math.hypot(dx, dy) > 8) dir.set(dx, dy);
     }
 
-    // Movement
-    if (time < this.knockbackUntil) {
-      player.setVelocity(player.body.velocity.x * 0.9, player.body.velocity.y * 0.9);
-    } else {
-      const left = this.cursors.left.isDown || this.wasd.left.isDown;
-      const right = this.cursors.right.isDown || this.wasd.right.isDown;
-      const up = this.cursors.up.isDown || this.wasd.up.isDown;
-      const down = this.cursors.down.isDown || this.wasd.down.isDown;
-      const dir = new Phaser.Math.Vector2((right ? 1 : 0) - (left ? 1 : 0), (down ? 1 : 0) - (up ? 1 : 0));
-      const speed = time < this.speedUntil ? PLAYER_SPEED * SPEED_BOOST : PLAYER_SPEED;
-      if (dir.lengthSq() > 0) dir.normalize().scale(speed);
-      player.setVelocity(dir.x, dir.y);
-      if (dir.x < -1) player.setFlipX(true);
-      else if (dir.x > 1) player.setFlipX(false);
-      // Small walking bob
-      player.setAngle(dir.lengthSq() > 0 ? Math.sin(time / 70) * 3 : 0);
+    const inverted = time < this.invertUntil;
+    if (inverted) dir.scale(-1);
+    if (dir.lengthSq() > 0) dir.normalize().scale(PLAYER_SPEED);
+    player.setVelocity(dir.x, dir.y);
+    if (dir.x < -1) player.setFlipX(true);
+    else if (dir.x > 1) player.setFlipX(false);
+    player.setAngle(dir.lengthSq() > 0 ? Math.sin(time / 70) * 3 : 0);
+
+    if (inverted && !this.invertedVisual) {
+      this.invertedVisual = true;
+      player.setTint(0x66f6ff);
+    } else if (!inverted && this.invertedVisual) {
+      this.invertedVisual = false;
+      player.clearTint();
     }
 
-    // Chasers: run straight at the player and slide along walls when blocked.
-    for (let i = 0; i < this.chasers.length; i++) {
-      const c = this.chasers[i];
-      const dx = player.x - c.x;
-      const dy = player.y - c.y;
+    // Distractions: all chase the player and speed up over time.
+    const maxSpeed = PLAYER_SPEED * ESCAPE_FACTOR;
+    const enemies = this.enemies.getChildren();
+    for (let i = 0; i < enemies.length; i++) {
+      const e = enemies[i];
+      if (!e.active) continue;
+      const def = e.getData('def');
+      const dx = player.x - e.x;
+      const dy = player.y - e.y;
       const dist = Math.hypot(dx, dy) || 1;
-      let nx = dx / dist;
-      let ny = dy / dist;
-      const b = c.body;
-      if (b.blocked.left || b.blocked.right) {
-        nx = 0;
-        ny = Math.sign(dy) || 1;
-      } else if (b.blocked.up || b.blocked.down) {
-        ny = 0;
-        nx = Math.sign(dx) || 1;
+      if (dist < this.closestApproach) {
+        this.closestApproach = dist;
+        this.closestName = def.name;
       }
-      c.setVelocity(nx * CHASER_SPEED * this.enemySpeedMul, ny * CHASER_SPEED * this.enemySpeedMul);
-      c.setFlipX(dx < 0);
-      c.setAngle(Math.sin(time / 110 + i * 2) * 7);
-    }
+      const sp = Math.min(def.speed * this.enemySpeedMul * this.speedScale, maxSpeed);
+      e.setVelocity((dx / dist) * sp, (dy / dist) * sp);
+      e.setFlipX(dx < 0);
+      e.setAngle(Math.sin(time / 110 + i * 2) * 6);
 
-    // Zigzaggers: fast, re-aim toward the player on a zigzag angle and bounce off walls.
-    for (let i = 0; i < this.zigzags.length; i++) {
-      const z = this.zigzags[i];
-      z.zigTimer -= delta;
-      if (z.zigTimer <= 0) {
-        z.zigTimer = this.rng.integerInRange(360, 600);
-        z.zigSign = -z.zigSign;
-        const ang = Phaser.Math.Angle.Between(z.x, z.y, player.x, player.y);
-        const a = ang + z.zigSign * 0.95 + this.rng.realInRange(-0.15, 0.15);
-        z.setVelocity(Math.cos(a) * ZIGZAG_SPEED * this.enemySpeedMul, Math.sin(a) * ZIGZAG_SPEED * this.enemySpeedMul);
+      if (def.ping && dist < NOTIFY_RADIUS && time >= e.getData('nextPingAt')) {
+        this.triggerPing(e, time);
       }
-      z.setFlipX(z.body.velocity.x < 0);
-      z.setAngle(time * 0.25 + i * 90);
     }
 
-    // Combo expiry and a fresh bait pickup while the arena is not too crowded.
-    if (this.combo > 0 && time > this.comboUntil) this.combo = 0;
-    if (!this.bait && this.baitRespawnAt && time >= this.baitRespawnAt) {
-      this.baitRespawnAt = 0;
-      if (this.countMinions() < MAX_EXTRA_ENEMIES) this.spawnBait();
-    }
-
-    // Reinforcements arrive at the rate set by the run director.
+    // Reinforcements arrive faster and the crowd grows as the run goes on.
     this.reinforceTimer -= delta;
     if (this.reinforceTimer <= 0) {
-      this.reinforceTimer += this.reinforceEvery;
-      if (this.countMinions() < MAX_EXTRA_ENEMIES) {
-        const extra = this.spawnExtraEnemy();
-        this.floatText(extra.x, extra.y - 70, 'DISTRACTION INCOMING!', '#ff8fa3', 20);
-        this.burstPurple.emitParticleAt(extra.x, extra.y, 12);
+      const interval = Math.max(1400, 3600 - elapsed * 70) / this.spawnRate;
+      this.reinforceTimer += interval;
+      const cap = Math.min(MAX_ENEMIES, 3 + Math.floor(elapsed / 5));
+      if (this.countEnemies() < cap) {
+        const def = this.pendingNotification ? NOTIFICATION : this.rng.pick(ENEMY_TYPES);
+        this.pendingNotification = false;
+        const e = this.spawnEnemy(def, 460);
+        this.floatText(e.x, e.y - 66, `${def.name} joined!`, def.color, 18);
       }
     }
 
-    if (this.boss) this.updateBoss(time, delta);
+    // Pickups keep spawning.
+    this.pickupTimer -= delta;
+    if (this.pickupTimer <= 0) {
+      this.pickupTimer = PICKUP_INTERVAL_MS;
+      this.maybeSpawnPickup();
+    }
 
-    // Boss shots expire after a while.
-    for (const shot of this.bossShots.getChildren()) {
-      if (!shot.active) continue;
-      shot.life = (shot.life ?? 3200) - delta;
-      if (shot.life <= 0) shot.destroy();
+    // Chaos: harmless popup spam and small screen shakes grow with time.
+    if (elapsed > 5) {
+      this.chaosTimer -= delta;
+      if (this.chaosTimer <= 0) {
+        this.chaosTimer = Math.max(450, 1300 - elapsed * 22);
+        this.spawnChaosPopup();
+      }
+    }
+    if (elapsed > 8) {
+      this.shakeTimer -= delta;
+      if (this.shakeTimer <= 0) {
+        this.shakeTimer = 2200;
+        this.cameras.main.shake(110, Math.min(0.011, 0.003 + elapsed * 0.0002));
+      }
     }
 
     this.updateHud(time);
   }
 
-  // ---------------------------------------------------------------- Chests
+  // ------------------------------------------------------------------ Game over
 
-  openChest(chest) {
-    if (this.finished || !chest.active) return;
-    const x = chest.x;
-    const y = chest.y;
-    const outcome = chest.getData('outcome');
-    const power = chest.getData('power');
-    this.chestsOpened += 1;
-
-    chest.disableBody(true, false);
-    chest.setTexture('chest-open');
-    chest.setScale(1, 1);
-    this.burstGold.emitParticleAt(x, y, 16);
-    this.cameras.main.shake(140, 0.008);
-    sfxChest();
-
-    if (outcome === 'powerup') {
-      const now = this.time.now;
-      if (power === 'speed') {
-        this.speedUntil = now + 9000;
-        this.floatText(x, y - 44, 'SPEED BOOST!', '#ffe14d', 26);
-      } else if (power === 'shield') {
-        this.shieldUntil = now + 7000;
-        this.floatText(x, y - 44, 'FOCUS SHIELD!', '#66f6ff', 26);
-      } else {
-        this.health = Math.min(MAX_HEARTS_CAP, this.health + 1);
-        this.floatText(x, y - 44, '+1 HEART', '#ff8fa3', 26);
-      }
-      this.applyBuffsVisual();
-      this.burstCyan.emitParticleAt(x, y, 20);
-      this.floatText(x, y - 76, 'LUCKY CHEST', '#7dffb2', 15);
-      this.addCombo(x, y);
-      sfxPowerup();
-    } else if (outcome === 'score') {
-      const bonus = this.rng.between(3, 8) * 100;
-      this.score += bonus;
-      this.burstGold.emitParticleAt(x, y, 24);
-      this.floatText(x, y - 44, `+${bonus} SCORE`, '#ffd166', 28);
-      this.addCombo(x, y);
-      sfxScore();
-    } else {
-      // Trap. If the arena is already crowded, pay score instead so it stays fair.
-      this.breakCombo(x, y);
-      if (this.countMinions() <= MAX_EXTRA_ENEMIES - 2) {
-        this.burstPurple.emitParticleAt(x, y, 28);
-        this.burstRed.emitParticleAt(x, y, 14);
-        this.cameras.main.shake(320, 0.02);
-        this.floatText(x, y - 44, 'TRAP! +2 DISTRACTIONS', '#ff4d6d', 28, true);
-        this.spawnExtraEnemy();
-        this.spawnExtraEnemy();
-        sfxTrap();
-      } else {
-        this.score += 300;
-        this.burstPurple.emitParticleAt(x, y, 18);
-        this.floatText(x, y - 44, 'TRAP... BUT +300 SCORE', '#ffd166', 22);
-        sfxTrap();
-      }
+  buildNearMiss(newBest, prevBest) {
+    const lines = [];
+    if (!newBest && prevBest > 0) {
+      const gap = prevBest - this.score;
+      lines.push(`Missed your best by ${gap} study item${gap === 1 ? '' : 's'}`);
+    } else if (newBest && prevBest > 0) {
+      lines.push(`New best! +${this.score - prevBest} over your old record`);
     }
-
-    this.updateHud();
+    if (this.score === 0) lines.push('You died before the first study item');
+    if (this.fakeTaken > 0) lines.push(`${this.fakeTaken === 1 ? 'ONE fake bait' : `${this.fakeTaken} fake baits`} grabbed — the label is the tell`);
+    if (this.closestApproach < 70 && this.closestName) lines.push(`${this.closestName} missed you by a few pixels`);
+    return lines.slice(0, 2);
   }
 
-  // ---------------------------------------------------------------- Boss
-
-  spawnBoss() {
-    const p = this.pickOpenPoint([{ x: this.player.x, y: this.player.y, dist: 380 }], 380, 70);
-
-    const sprite = this.physics.add.image(p.x, p.y, 'deadline').setDepth(22);
-    sprite.setScale(0.1);
-    sprite.body.setSize(76, 76, true);
-    sprite.setCollideWorldBounds(true);
-    this.enemies.add(sprite);
-    this.tweens.add({ targets: sprite, scale: 1.25, duration: 550, ease: 'Back.easeOut' });
-    this.addGlow('glow-red', sprite, 0, 0, 2.8, 0.7, 5).pulse = 0.15;
-
-    this.boss = {
-      sprite,
-      hp: BOSS_HP,
-      maxHp: BOSS_HP,
-      state: 'intro',
-      timer: 1000,
-      attackStep: 0,
-      chargeX: 0,
-      chargeY: 0,
-      barrageLeft: 0,
-      barrageTimer: 0,
-    };
-    this.updateBossBar();
-
-    // Overtime so the boss fight is winnable.
-    this.timeLeft += BOSS_OVERTIME;
-    this.totalTime += BOSS_OVERTIME;
-    this.lastTickSecond = Math.ceil(this.timeLeft);
-    this.hintText.setText('BAIT THE DEADLINE INTO A WALL TO CRACK IT   ·   Dodge the red shards');
-    this.hintText.setColor('#ffb3c0');
-
-    this.cameras.main.shake(520, 0.022);
-    this.cameras.main.flash(240, 255, 45, 80);
-    this.burstRed.emitParticleAt(p.x, p.y, 36);
-    this.floatText(this.player.x, this.player.y - 64, `+${BOSS_OVERTIME}s OVERTIME!`, '#66f6ff', 26);
-    sfxBoss();
-
-    // Warning banner
-    const banner = this.add
-      .text(VIEW_W / 2, 150, 'THE DEADLINE HAS ARRIVED', {
-        fontFamily: FONT,
-        fontSize: '44px',
-        fontStyle: 'bold',
-        color: '#ff4d6d',
-      })
-      .setOrigin(0.5)
-      .setScrollFactor(0)
-      .setDepth(130)
-      .setAlpha(0);
-    banner.setShadow(0, 0, '#ff2d55', 24, true, true);
-    this.tweens.add({ targets: banner, alpha: 1, scale: { from: 1.4, to: 1 }, duration: 280, ease: 'Back.easeOut' });
-    this.tweens.add({ targets: banner, alpha: 0, delay: 1700, duration: 400, onComplete: () => banner.destroy() });
-  }
-
-  showAimLine(x, y, nx, ny) {
-    this.hideAimLine();
-    const len = 1400;
-    const g = this.add.graphics().setDepth(8);
-    g.lineStyle(6, 0xff2d55, 0.28);
-    g.lineBetween(x, y, x + nx * len, y + ny * len);
-    g.lineStyle(2, 0xffb3c0, 0.75);
-    g.lineBetween(x, y, x + nx * len, y + ny * len);
-    this.bossAimLine = g;
-  }
-
-  hideAimLine() {
-    if (this.bossAimLine) {
-      this.bossAimLine.destroy();
-      this.bossAimLine = null;
-    }
-  }
-
-  updateBoss(time, delta) {
-    const b = this.boss;
-    const s = b.sprite;
-    const player = this.player;
-    const bd = s.body;
-
-    switch (b.state) {
-      case 'intro': {
-        b.timer -= delta;
-        s.setVelocity(0, 0);
-        s.setAngle(Math.sin(time / 45) * 5);
-        if (b.timer <= 0) {
-          s.setAngle(0);
-          b.state = 'chase';
-          b.timer = 1100;
-        }
-        break;
-      }
-      case 'chase': {
-        const dx = player.x - s.x;
-        const dy = player.y - s.y;
-        const dist = Math.hypot(dx, dy) || 1;
-        let nx = dx / dist;
-        let ny = dy / dist;
-        if (bd.blocked.left || bd.blocked.right) {
-          nx = 0;
-          ny = Math.sign(dy) || 1;
-        } else if (bd.blocked.up || bd.blocked.down) {
-          ny = 0;
-          nx = Math.sign(dx) || 1;
-        }
-        s.setVelocity(nx * BOSS_CHASE_SPEED * this.enemySpeedMul, ny * BOSS_CHASE_SPEED * this.enemySpeedMul);
-        s.setFlipX(dx < 0);
-        s.setAngle(Math.sin(time / 140) * 4);
-        b.timer -= delta;
-        if (b.timer <= 0) {
-          s.setVelocity(0, 0);
-          if (b.attackStep % 2 === 0) {
-            // Pattern 1: Rage Charge. Aims, telegraphs, then rushes in a straight line.
-            b.attackStep += 1;
-            b.state = 'telegraph';
-            b.timer = 700;
-            const a = Phaser.Math.Angle.Between(s.x, s.y, player.x, player.y);
-            b.chargeX = Math.cos(a);
-            b.chargeY = Math.sin(a);
-            s.setFlipX(b.chargeX < 0);
-            this.showAimLine(s.x, s.y, b.chargeX, b.chargeY);
-            sfxCharge();
-          } else {
-            // Pattern 2: Deadline Barrage. Fires three fans of red shards.
-            b.attackStep += 1;
-            b.state = 'barrage';
-            b.barrageLeft = 3;
-            b.barrageTimer = 0;
-            this.floatText(s.x, s.y - 76, 'DEADLINE BARRAGE!', '#ff8fa3', 22);
-          }
-        }
-        break;
-      }
-      case 'telegraph': {
-        b.timer -= delta;
-        s.setVelocity(0, 0);
-        s.setTint(Math.floor(time / 70) % 2 ? 0xffffff : 0xffb3c0);
-        if (b.timer <= 0) {
-          s.clearTint();
-          this.hideAimLine();
-          b.state = 'charge';
-          b.timer = 1300;
-          s.setVelocity(b.chargeX * BOSS_CHARGE_SPEED, b.chargeY * BOSS_CHARGE_SPEED);
-          sfxDash();
-        }
-        break;
-      }
-      case 'charge': {
-        b.timer -= delta;
-        if (bd.blocked.left || bd.blocked.right || bd.blocked.up || bd.blocked.down) {
-          this.bossSlam();
-        } else {
-          s.setVelocity(b.chargeX * BOSS_CHARGE_SPEED, b.chargeY * BOSS_CHARGE_SPEED);
-          if (b.timer <= 0) {
-            s.setVelocity(0, 0);
-            b.state = 'recover';
-            b.timer = 450;
-          }
-        }
-        break;
-      }
-      case 'stunned': {
-        b.timer -= delta;
-        s.setVelocity(0, 0);
-        s.setAngle(Math.sin(time / 70) * 10);
-        if (b.timer <= 0) {
-          s.setAngle(0);
-          s.clearTint();
-          b.state = 'chase';
-          b.timer = 900;
-        }
-        break;
-      }
-      case 'recover': {
-        b.timer -= delta;
-        s.setVelocity(0, 0);
-        if (b.timer <= 0) {
-          b.state = 'chase';
-          b.timer = 1000;
-        }
-        break;
-      }
-      case 'barrage': {
-        s.setVelocity(0, 0);
-        s.setAngle(Math.sin(time / 50) * 3);
-        b.barrageTimer -= delta;
-        if (b.barrageLeft > 0 && b.barrageTimer <= 0) {
-          this.fireBarrage();
-          b.barrageLeft -= 1;
-          b.barrageTimer = 330;
-        }
-        if (b.barrageLeft <= 0 && b.barrageTimer <= 0) {
-          s.setAngle(0);
-          b.state = 'chase';
-          b.timer = 900;
-        }
-        break;
-      }
-    }
-  }
-
-  bossSlam() {
-    const b = this.boss;
-    if (!b) return;
-    const s = b.sprite;
-    s.setVelocity(0, 0);
-    b.hp = Math.max(0, b.hp - BOSS_SLAM_DAMAGE);
-    this.score += 200;
-
-    this.cameras.main.shake(320, 0.026);
-    this.cameras.main.flash(140, 255, 210, 90);
-    this.burstGold.emitParticleAt(s.x, s.y, 26);
-    this.burstRed.emitParticleAt(s.x, s.y, 14);
-    this.floatText(s.x, s.y - 78, `CRACK! -${BOSS_SLAM_DAMAGE}`, '#ffd166', 28);
-    sfxBossHit();
-    this.updateBossBar();
-
-    if (b.hp <= 0) {
-      this.defeatBoss();
-      return;
-    }
-    b.state = 'stunned';
-    b.timer = 1500;
-    s.setTint(0xffd166);
-  }
-
-  fireBarrage() {
-    const b = this.boss;
-    if (!b) return;
-    const s = b.sprite;
-    const base = Phaser.Math.Angle.Between(s.x, s.y, this.player.x, this.player.y);
-    const offsets = [-0.5, -0.25, 0, 0.25, 0.5];
-    for (const off of offsets) {
-      const a = base + off;
-      const shot = this.physics.add.image(s.x + Math.cos(a) * 54, s.y + Math.sin(a) * 54, 'orb').setDepth(23);
-      shot.body.setCircle(8, 4, 4);
-      shot.life = 3200;
-      this.bossShots.add(shot);
-      shot.setVelocity(Math.cos(a) * BOSS_SHOT_SPEED, Math.sin(a) * BOSS_SHOT_SPEED);
-      this.addGlow('glow-red', shot, 0, 0, 0.75, 0.7, 5);
-    }
-    sfxShot();
-  }
-
-  clearBossShots() {
-    for (const shot of this.bossShots.getChildren()) {
-      if (shot.active) shot.destroy();
-    }
-  }
-
-  defeatBoss() {
-    const b = this.boss;
-    if (!b) return;
-    const s = b.sprite;
-    const x = s.x;
-    const y = s.y;
-
-    this.burstRed.emitParticleAt(x, y, 44);
-    this.burstGold.emitParticleAt(x, y, 44);
-    this.burstCyan.emitParticleAt(x, y, 24);
-    this.hideAimLine();
-    this.clearBossShots();
-    this.boss = null;
-    s.destroy();
-    this.updateBossBar();
-
-    this.score += 2000;
-    this.cameras.main.shake(540, 0.03);
-    this.cameras.main.flash(240, 255, 240, 200);
-    this.floatText(x, y - 40, 'DEADLINE DEFEATED! +2000', '#ffd166', 30);
-    this.hintText.setText('You beat the Deadline!');
-    this.hintText.setColor('#7dffb2');
-    sfxBossDown();
-    this.endGame(true, 'boss');
-  }
-
-  // ---------------------------------------------------------------- Game flow
-
-  onCollect(crystal) {
-    if (this.finished || !crystal.active) return;
-    const x = crystal.x;
-    const y = crystal.y;
-    const name = crystal.getData('name') || 'Study item';
-    crystal.disableBody(true, true);
-    crystal.destroy();
-
-    this.collected += 1;
-    this.score += 500;
-    sfxPickup();
-    this.burstCyan.emitParticleAt(x, y, 24);
-    this.burstGold.emitParticleAt(x, y, 10);
-    this.cameras.main.flash(110, 70, 200, 255);
-    this.cameras.main.shake(130, 0.008);
-    this.floatText(x, y - 50, `+500  ${name}`, '#66f6ff', 24, true);
-    this.addCombo(x, y);
-    this.updateHud();
-
-    if (this.collected >= CRYSTAL_COUNT && !this.boss) {
-      this.spawnBoss();
-    }
-  }
-
-  // Returns true when the hit was applied.
-  onPlayerHit(enemy) {
-    if (this.finished) return false;
-    const now = this.time.now;
-    if (now < this.invulnUntil) return false;
-
-    const player = this.player;
-
-    // The boss cannot hurt the player while it arrives or while it is stunned.
-    if (this.boss && enemy === this.boss.sprite && (this.boss.state === 'intro' || this.boss.state === 'stunned')) {
-      return false;
-    }
-
-    // Shield power-up absorbs the hit.
-    if (now < this.shieldUntil) {
-      this.invulnUntil = now + 450;
-      this.knockbackUntil = now + 120;
-      const ang = Phaser.Math.Angle.Between(enemy.x, enemy.y, player.x, player.y);
-      player.setVelocity(Math.cos(ang) * 300, Math.sin(ang) * 300);
-      this.burstCyan.emitParticleAt(player.x, player.y, 12);
-      this.cameras.main.shake(110, 0.008);
-      this.floatText(player.x, player.y - 46, 'BLOCKED', '#66f6ff', 18);
-      sfxBlock();
-      return false;
-    }
-
-    this.health -= 1;
-    this.damageTaken += 1;
-    this.invulnUntil = now + 1300;
-    this.knockbackUntil = now + 180;
-    this.breakCombo(player.x, player.y);
-
-    // Knockback away from the enemy
-    const ang = Phaser.Math.Angle.Between(enemy.x, enemy.y, player.x, player.y);
-    player.setVelocity(Math.cos(ang) * 430, Math.sin(ang) * 430);
-
-    // Feedback: shake, flash, particles, blink, sound
-    this.cameras.main.shake(280, 0.024);
-    this.cameras.main.flash(180, 255, 45, 80);
-    this.burstRed.emitParticleAt(player.x, player.y, 22);
-    this.tweens.add({ targets: player, alpha: 0.3, duration: 100, yoyo: true, repeat: 5, onComplete: () => player.setAlpha(1) });
-    sfxHit();
-    this.updateHud();
-
-    if (this.health <= 0) {
-      this.health = 0;
-      this.endGame(false, 'dead');
-    }
-    return true;
-  }
-
-  endGame(win, reason) {
+  endRun() {
     if (this.finished) return;
     this.finished = true;
+    this.finishedAt = this.time.now;
+    this.touchTarget = null;
 
-    this.hideAimLine();
-    this.clearBossShots();
     const player = this.player;
-    player.setVelocity(0, 0);
-    player.setAlpha(1);
+    player.setVelocity(0, 0).setAlpha(1);
     for (const e of this.enemies.getChildren()) e.setVelocity(0, 0);
 
-    if (win) {
-      const timeBonus = Math.round(Math.max(0, this.timeLeft)) * 20;
-      const healthBonus = this.health * 100;
-      this.score += timeBonus + healthBonus;
-      this.burstCyan.emitParticleAt(player.x, player.y, 40);
-      this.burstGold.emitParticleAt(player.x, player.y, 30);
-      this.cameras.main.flash(220, 120, 240, 255);
-      sfxWin();
-    } else {
-      this.burstRed.emitParticleAt(player.x, player.y, 36);
-      this.cameras.main.shake(460, 0.028);
-      sfxLose();
-    }
-
+    const prevBest = this.best;
     let newBest = false;
     if (this.score > this.best) {
       this.best = this.score;
       newBest = true;
       this.saveBest(this.best);
     }
+
+    this.burstRed.emitParticleAt(player.x, player.y, 46);
+    this.cameras.main.shake(480, 0.034);
+    this.cameras.main.flash(200, 255, 45, 80);
+    sfxHit();
+    sfxLose();
     this.updateHud();
-    this.showOverlay(win, reason, newBest);
+    this.showOverlay(newBest, prevBest);
 
     // Ask the run director for the next run's settings. The answer is optional:
     // requestDirector always resolves to a valid config (Groq answer or fallback).
     const summary = {
-      time_survived: Math.round(Math.max(0, this.totalTime - this.timeLeft)),
-      damage_taken: this.damageTaken,
-      chests_opened: this.chestsOpened,
-      crystals_collected: this.collected,
-      bait_taken: this.baitTaken,
-      outcome: win ? 'victory' : reason === 'time' ? 'timeout' : 'knockout',
+      time_survived: Math.round(this.elapsedMs / 1000),
+      damage_taken: 1,
+      chests_opened: 0,
+      crystals_collected: this.score,
+      bait_taken: this.fakeTaken,
       score: this.score,
+      outcome: 'knockout',
     };
     const token = this.runToken;
     requestDirector(summary).then((cfg) => {
@@ -1304,75 +830,44 @@ export default class GameScene extends Phaser.Scene {
       }
       if (this.tauntText && this.tauntText.active) {
         this.tauntText.setText(`“${cfg.taunt}”`);
-        const every = ((REINFORCE_BASE_MS / cfg.spawn_rate) / 1000).toFixed(1);
-        const chests = `${cfg.chest_count} chest${cfg.chest_count === 1 ? '' : 's'}`;
-        this.planText.setText(`NEXT RUN  ·  enemy speed ×${cfg.enemy_speed.toFixed(2)}  ·  reinforcements every ${every}s  ·  ${chests}`);
+        if (this.mode === 'daily') {
+          this.planText.setText('DAILY CHALLENGE  ·  same seed for everyone. The next daily run uses the same layout.');
+        } else {
+          this.planText.setText(
+            `NEXT RUN  ·  enemy speed ×${cfg.enemy_speed.toFixed(2)}  ·  distractions arrive ${cfg.spawn_rate.toFixed(2)}× faster`
+          );
+        }
       }
     });
   }
 
-  buildRoast(win) {
-    const n = this.baitTaken;
-    const c = this.collected;
-    const times = n === 1 ? 'once' : `${n} times`;
-    const lossLines = [
-      `You collected ${c} of ${CRYSTAL_COUNT} crystals and took the bait ${times}. The exam is not impressed.`,
-      `Bait taken: ${n}. Crystals collected: ${c}/${CRYSTAL_COUNT}. Bold strategy. Terrible result.`,
-      `You collected ${c} crystals, took the bait ${times}, and still called it "studying".`,
-      `Bait taken ${n}, crystals collected ${c}. The internet ate your study time and asked for seconds.`,
-    ];
-    const winLines = [
-      `You collected ${CRYSTAL_COUNT} crystals and took the bait ${times}. A pass is a pass.`,
-      `Bait taken: ${n}. Crystals collected: ${CRYSTAL_COUNT}/${CRYSTAL_COUNT}. You studied... eventually.`,
-    ];
-    return this.rng.pick(win ? winLines : lossLines);
-  }
+  showOverlay(newBest, prevBest) {
+    const accent = 0xff4d6d;
 
-  showOverlay(win, reason, newBest) {
-    const accent = win ? 0x5ff6ff : 0xff4d6d;
-    const accentCss = win ? '#5ff6ff' : '#ff4d6d';
+    this.add.rectangle(0, 0, VIEW_W, VIEW_H, 0x05030f, 0.84).setOrigin(0).setScrollFactor(0).setDepth(150);
 
-    this.add.rectangle(0, 0, VIEW_W, VIEW_H, 0x05030f, 0.82).setOrigin(0).setScrollFactor(0).setDepth(150);
-
-    const panel = this.add.rectangle(VIEW_W / 2, 300, 720, 568, 0x140f2e, 0.98);
+    const panel = this.add.rectangle(VIEW_W / 2, 300, 720, 560, 0x140f2e, 0.98);
     panel.setStrokeStyle(3, accent, 0.95).setScrollFactor(0).setDepth(151);
 
     const title = this.add
-      .text(VIEW_W / 2, 64, win ? 'VICTORY!' : 'GAME OVER', {
+      .text(VIEW_W / 2, 62, 'GAME OVER', {
         fontFamily: FONT,
-        fontSize: '56px',
+        fontSize: '54px',
         fontStyle: 'bold',
-        color: accentCss,
+        color: '#ff4d6d',
       })
       .setOrigin(0.5)
       .setScrollFactor(0)
       .setDepth(152);
-    title.setShadow(0, 0, accentCss, 26, true, true);
+    title.setShadow(0, 0, '#ff2d55', 26, true, true);
 
-    let subtitleText;
-    if (win) subtitleText = 'The Deadline missed its own deadline. You win!';
-    else if (reason === 'time') subtitleText = 'The exam started without you. The distractions win... this time.';
-    else subtitleText = 'The distractions knocked you out. Rage and retry!';
-
+    // Cause of death by name.
     this.add
-      .text(VIEW_W / 2, 110, subtitleText, {
+      .text(VIEW_W / 2, 112, `Killed by: ${this.killedBy}`, {
         fontFamily: FONT,
-        fontSize: '17px',
-        color: '#d9d4ff',
-        align: 'center',
-        wordWrap: { width: 640 },
-      })
-      .setOrigin(0.5)
-      .setScrollFactor(0)
-      .setDepth(152);
-
-    // Roast line: always mentions bait taken and crystals collected.
-    this.add
-      .text(VIEW_W / 2, 148, this.buildRoast(win), {
-        fontFamily: FONT,
-        fontSize: '17px',
-        fontStyle: 'bold italic',
-        color: '#ffd166',
+        fontSize: '24px',
+        fontStyle: 'bold',
+        color: '#ffb3c0',
         align: 'center',
         wordWrap: { width: 650 },
       })
@@ -1380,94 +875,54 @@ export default class GameScene extends Phaser.Scene {
       .setScrollFactor(0)
       .setDepth(152);
 
-    const scoreLine = win
-      ? `Score: ${this.score}   (study items + boss + time bonus + health bonus)`
-      : `Score: ${this.score}`;
-    const bestLine = newBest ? `Best: ${this.best}   ★ NEW BEST! ★` : `Best: ${this.best}`;
-
+    const scoreLine = newBest
+      ? `Score: ${this.score}   ·   Best: ${this.best}   ★ NEW BEST! ★`
+      : `Score: ${this.score}   ·   Best: ${this.best}`;
     this.add
-      .text(VIEW_W / 2, 198, scoreLine, {
-        fontFamily: FONT,
-        fontSize: '20px',
-        fontStyle: 'bold',
-        color: '#ffd166',
-      })
-      .setOrigin(0.5)
-      .setScrollFactor(0)
-      .setDepth(152);
-
-    this.add
-      .text(VIEW_W / 2, 226, bestLine, {
-        fontFamily: FONT,
-        fontSize: '19px',
-        fontStyle: 'bold',
-        color: newBest ? '#7dffb2' : '#b9b3e6',
-      })
-      .setOrigin(0.5)
-      .setScrollFactor(0)
-      .setDepth(152);
-
-    const bossLine = this.boss ? 'Boss: still ticking' : win ? 'Boss: defeated' : 'Boss: not defeated';
-    const shownHealth = `${this.health}/${Math.max(MAX_HEALTH, this.health)}`;
-    this.add
-      .text(VIEW_W / 2, 256, `Study items: ${this.collected}/${CRYSTAL_COUNT}   ·   Bait taken: ${this.baitTaken}   ·   Health: ${shownHealth}   ·   ${bossLine}`, {
-        fontFamily: FONT,
-        fontSize: '15px',
-        color: '#b9b3e6',
-      })
-      .setOrigin(0.5)
-      .setScrollFactor(0)
-      .setDepth(152);
-
-    this.add.rectangle(VIEW_W / 2, 280, 620, 1, accent, 0.35).setScrollFactor(0).setDepth(152);
-
-    // Restart button
-    const btn = this.add.rectangle(VIEW_W / 2, 322, 300, 52, accent, 0.16).setScrollFactor(0).setDepth(152);
-    btn.setStrokeStyle(3, accent, 1);
-    btn.setInteractive({ useHandCursor: true });
-    this.add
-      .text(VIEW_W / 2, 322, 'RESTART  (R)', {
+      .text(VIEW_W / 2, 156, scoreLine, {
         fontFamily: FONT,
         fontSize: '24px',
         fontStyle: 'bold',
-        color: '#ffffff',
-      })
-      .setOrigin(0.5)
-      .setScrollFactor(0)
-      .setDepth(153);
-
-    btn.on('pointerover', () => btn.setFillStyle(accent, 0.35));
-    btn.on('pointerout', () => btn.setFillStyle(accent, 0.16));
-    btn.on('pointerdown', () => {
-      btn.disableInteractive();
-      this.scene.restart({ config: this.nextConfig || FALLBACK_CONFIG });
-    });
-
-    this.add
-      .text(VIEW_W / 2, 358, 'or press R to restart instantly', {
-        fontFamily: FONT,
-        fontSize: '14px',
-        color: '#8f88c7',
+        color: newBest ? '#7dffb2' : '#ffd166',
       })
       .setOrigin(0.5)
       .setScrollFactor(0)
       .setDepth(152);
 
+    // Near-miss line(s) for this run.
+    const nearMiss = this.buildNearMiss(newBest, prevBest);
+    if (nearMiss.length) {
+      this.add
+        .text(VIEW_W / 2, 188, nearMiss.join('\n'), {
+          fontFamily: FONT,
+          fontSize: '17px',
+          fontStyle: 'bold',
+          color: '#a6fbff',
+          align: 'center',
+          lineSpacing: 2,
+          wordWrap: { width: 660 },
+        })
+        .setOrigin(0.5, 0)
+        .setScrollFactor(0)
+        .setDepth(152);
+    }
+
     this.add
-      .text(VIEW_W / 2, 382, `Run seed: ${this.seed}   ·   add ?seed=${this.seed} to the URL to replay this run`, {
-        fontFamily: FONT,
-        fontSize: '13px',
-        color: '#6f68a8',
-      })
+      .text(
+        VIEW_W / 2,
+        252,
+        `Survived ${(this.elapsedMs / 1000).toFixed(1)}s   ·   Best combo ×${this.bestMult}   ·   Fake bait ${this.fakeTaken}`,
+        { fontFamily: FONT, fontSize: '15px', color: '#b9b3e6' }
+      )
       .setOrigin(0.5)
       .setScrollFactor(0)
       .setDepth(152);
 
-    this.add.rectangle(VIEW_W / 2, 400, 620, 1, accent, 0.2).setScrollFactor(0).setDepth(152);
+    this.add.rectangle(VIEW_W / 2, 278, 620, 1, accent, 0.35).setScrollFactor(0).setDepth(152);
 
     // Run director: taunt and the next run's settings.
     this.directorLabel = this.add
-      .text(VIEW_W / 2, 416, 'RUN DIRECTOR', {
+      .text(VIEW_W / 2, 292, `RUN DIRECTOR  ·  ${this.aiSource === 'groq' ? 'LIVE AI (GROQ)' : 'FALLBACK'}`, {
         fontFamily: FONT,
         fontSize: '13px',
         fontStyle: 'bold',
@@ -1478,26 +933,65 @@ export default class GameScene extends Phaser.Scene {
       .setDepth(152);
 
     this.tauntText = this.add
-      .text(VIEW_W / 2, 448, 'The Director is sizing up your run...', {
+      .text(VIEW_W / 2, 312, 'The Director is sizing up your run...', {
         fontFamily: FONT,
-        fontSize: '17px',
+        fontSize: '16px',
         fontStyle: 'bold italic',
         color: '#ffb3c0',
         align: 'center',
-        wordWrap: { width: 640 },
+        wordWrap: { width: 660 },
+      })
+      .setOrigin(0.5, 0)
+      .setScrollFactor(0)
+      .setDepth(152);
+
+    this.planText = this.add
+      .text(VIEW_W / 2, 360, 'Next-run settings load in a moment.', {
+        fontFamily: FONT,
+        fontSize: '14px',
+        color: '#9d95d8',
+        align: 'center',
+        wordWrap: { width: 660 },
+      })
+      .setOrigin(0.5, 0)
+      .setScrollFactor(0)
+      .setDepth(152);
+
+    // Restart button. Tap anywhere or press R.
+    const btn = this.add.rectangle(VIEW_W / 2, 448, 340, 52, accent, 0.16).setScrollFactor(0).setDepth(152);
+    btn.setStrokeStyle(3, accent, 1);
+    btn.setInteractive({ useHandCursor: true });
+    this.add
+      .text(VIEW_W / 2, 448, 'RESTART  (R / TAP)', {
+        fontFamily: FONT,
+        fontSize: '24px',
+        fontStyle: 'bold',
+        color: '#ffffff',
+      })
+      .setOrigin(0.5)
+      .setScrollFactor(0)
+      .setDepth(153);
+    btn.on('pointerover', () => btn.setFillStyle(accent, 0.35));
+    btn.on('pointerout', () => btn.setFillStyle(accent, 0.16));
+    btn.on('pointerdown', () => this.restartRun());
+
+    this.add
+      .text(VIEW_W / 2, 490, 'Tap anywhere or press R to restart instantly', {
+        fontFamily: FONT,
+        fontSize: '14px',
+        color: '#8f88c7',
       })
       .setOrigin(0.5)
       .setScrollFactor(0)
       .setDepth(152);
 
-    this.planText = this.add
-      .text(VIEW_W / 2, 520, 'Next-run settings load in a moment.', {
-        fontFamily: FONT,
-        fontSize: '14px',
-        color: '#9d95d8',
-        align: 'center',
-        wordWrap: { width: 650 },
-      })
+    this.add
+      .text(
+        VIEW_W / 2,
+        514,
+        `Run seed: ${this.seed}${this.mode === 'daily' ? '  ·  DAILY CHALLENGE' : ''}   ·   add ?seed=${this.seed} to the URL to replay`,
+        { fontFamily: FONT, fontSize: '12px', color: '#6f68a8' }
+      )
       .setOrigin(0.5)
       .setScrollFactor(0)
       .setDepth(152);

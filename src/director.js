@@ -6,7 +6,7 @@ export const FALLBACK_CONFIG = Object.freeze({
   enemy_speed: 1,
   spawn_rate: 1,
   chest_count: 2,
-  taunt: 'Back for more? The Deadline is still laughing.',
+  taunt: 'Back for more? The internet is still laughing.',
   ai_source: 'fallback',
 });
 

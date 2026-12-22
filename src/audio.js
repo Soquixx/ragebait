@@ -153,3 +153,14 @@ export function sfxBlock() {
   tone(1320, 0.08, { type: 'sine', vol: 0.14 });
   tone(880, 0.14, { type: 'sine', vol: 0.12, delay: 0.05 });
 }
+
+export function sfxCombo() {
+  tone(660, 0.09, { type: 'square', vol: 0.08 });
+  tone(880, 0.12, { type: 'triangle', vol: 0.16, delay: 0.06 });
+  tone(1320, 0.16, { type: 'triangle', vol: 0.16, delay: 0.12 });
+}
+
+export function sfxWave() {
+  tone(300, 0.3, { type: 'sawtooth', vol: 0.14, slideTo: 620 });
+  tone(150, 0.32, { type: 'square', vol: 0.1, delay: 0.12, slideTo: 520 });
+}

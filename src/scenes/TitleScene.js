@@ -1,6 +1,7 @@
 import Phaser from 'phaser';
 import { unlockAudio } from '../audio.js';
 import { FALLBACK_CONFIG } from '../director.js';
+import { dateStamp, dailySeed, bestKey, readBest } from '../daily.js';
 
 const VIEW_W = 960;
 const VIEW_H = 600;
@@ -13,6 +14,10 @@ export default class TitleScene extends Phaser.Scene {
 
   create() {
     this.started = false;
+    this.dayStamp = dateStamp();
+    this.dailySeedValue = dailySeed(this.dayStamp);
+    const normalBest = readBest(bestKey('normal'));
+    const dailyBest = readBest(bestKey('daily', this.dayStamp));
 
     this.add.tileSprite(0, 0, VIEW_W, VIEW_H, 'grid').setOrigin(0).setDepth(-10);
     this.add.rectangle(VIEW_W / 2, VIEW_H / 2, VIEW_W, VIEW_H, 0x0b0819, 0.55).setDepth(-9);
@@ -29,7 +34,7 @@ export default class TitleScene extends Phaser.Scene {
     this.tweens.add({ targets: devil, y: 428, duration: 950, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
 
     const title = this.add
-      .text(VIEW_W / 2, 118, 'RAGEBAIT', {
+      .text(VIEW_W / 2, 104, 'RAGEBAIT', {
         fontFamily: FONT,
         fontSize: '104px',
         fontStyle: 'bold',
@@ -41,7 +46,7 @@ export default class TitleScene extends Phaser.Scene {
     this.tweens.add({ targets: title, scale: 1.035, duration: 1300, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
 
     this.add
-      .text(VIEW_W / 2, 208, 'You came to study. The internet had other plans.', {
+      .text(VIEW_W / 2, 192, 'You came to study. The internet had other plans.', {
         fontFamily: FONT,
         fontSize: '24px',
         fontStyle: 'bold',
@@ -51,21 +56,30 @@ export default class TitleScene extends Phaser.Scene {
       .setShadow(0, 2, '#000000', 6, false, true);
 
     this.add
-      .text(VIEW_W / 2, 254, 'Distractions are the enemies. Study items are the goal. Grab all 3.', {
+      .text(VIEW_W / 2, 236, 'Grab study items. Touch anything else and you die.', {
         fontFamily: FONT,
-        fontSize: '18px',
+        fontSize: '22px',
+        fontStyle: 'bold',
         color: '#ffd166',
       })
       .setOrigin(0.5);
 
-    // Start button
-    const btn = this.add.rectangle(VIEW_W / 2, 356, 300, 62, 0xff4d6d, 0.2);
+    this.add
+      .text(VIEW_W / 2, 264, 'Some pickups are fake. Read the label.', {
+        fontFamily: FONT,
+        fontSize: '16px',
+        color: '#ffb3c0',
+      })
+      .setOrigin(0.5);
+
+    // Normal run button
+    const btn = this.add.rectangle(VIEW_W / 2 - 162, 330, 288, 60, 0xff4d6d, 0.2);
     btn.setStrokeStyle(3, 0xff4d6d, 1);
     btn.setInteractive({ useHandCursor: true });
     this.add
-      .text(VIEW_W / 2, 356, 'START', {
+      .text(VIEW_W / 2 - 162, 330, 'START', {
         fontFamily: FONT,
-        fontSize: '32px',
+        fontSize: '30px',
         fontStyle: 'bold',
         color: '#ffffff',
       })
@@ -73,18 +87,52 @@ export default class TitleScene extends Phaser.Scene {
     this.tweens.add({ targets: btn, alpha: 0.6, duration: 700, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
     btn.on('pointerover', () => btn.setFillStyle(0xff4d6d, 0.4));
     btn.on('pointerout', () => btn.setFillStyle(0xff4d6d, 0.2));
-    btn.on('pointerdown', () => this.startRun());
+    btn.on('pointerdown', () => this.startRun('normal'));
+
+    // Daily Challenge button: same seed and layout for everyone today.
+    const dailyBtn = this.add.rectangle(VIEW_W / 2 + 162, 330, 288, 60, 0x66f6ff, 0.14);
+    dailyBtn.setStrokeStyle(3, 0x66f6ff, 1);
+    dailyBtn.setInteractive({ useHandCursor: true });
+    this.add
+      .text(VIEW_W / 2 + 162, 330, 'DAILY CHALLENGE', {
+        fontFamily: FONT,
+        fontSize: '23px',
+        fontStyle: 'bold',
+        color: '#ffffff',
+      })
+      .setOrigin(0.5);
+    dailyBtn.on('pointerover', () => dailyBtn.setFillStyle(0x66f6ff, 0.32));
+    dailyBtn.on('pointerout', () => dailyBtn.setFillStyle(0x66f6ff, 0.14));
+    dailyBtn.on('pointerdown', () => this.startRun('daily'));
 
     this.add
-      .text(VIEW_W / 2, 406, 'or press ENTER / SPACE', {
+      .text(VIEW_W / 2, 376, `Daily seed ${this.dailySeedValue}  ·  ${this.dayStamp}  ·  same layout for everyone`, {
         fontFamily: FONT,
         fontSize: '15px',
+        fontStyle: 'bold',
+        color: '#a6fbff',
+      })
+      .setOrigin(0.5);
+
+    this.add
+      .text(VIEW_W / 2, 402, `ENTER / SPACE starts a normal run`, {
+        fontFamily: FONT,
+        fontSize: '14px',
         color: '#8f88c7',
       })
       .setOrigin(0.5);
 
     this.add
-      .text(VIEW_W / 2, 448, 'WASD / ARROWS to move   ·   R restarts after a run', {
+      .text(VIEW_W / 2, 426, `BEST  ·  NORMAL ${normalBest}  ·  DAILY ${dailyBest}`, {
+        fontFamily: FONT,
+        fontSize: '17px',
+        fontStyle: 'bold',
+        color: '#ffd166',
+      })
+      .setOrigin(0.5);
+
+    this.add
+      .text(VIEW_W / 2, 452, 'WASD / ARROWS or drag to move   ·   R or tap restarts instantly', {
         fontFamily: FONT,
         fontSize: '15px',
         color: '#b9b3e6',
@@ -102,14 +150,23 @@ export default class TitleScene extends Phaser.Scene {
 
     this.input.keyboard.on('keydown', unlockAudio);
     this.input.on('pointerdown', unlockAudio);
-    this.input.keyboard.once('keydown-ENTER', () => this.startRun());
-    this.input.keyboard.once('keydown-SPACE', () => this.startRun());
+    this.input.keyboard.once('keydown-ENTER', () => this.startRun('normal'));
+    this.input.keyboard.once('keydown-SPACE', () => this.startRun('normal'));
   }
 
-  startRun() {
+  startRun(mode) {
     if (this.started) return;
     this.started = true;
     unlockAudio();
-    this.scene.start('Game', { config: FALLBACK_CONFIG });
+    if (mode === 'daily') {
+      this.scene.start('Game', {
+        mode: 'daily',
+        seed: this.dailySeedValue,
+        dayStamp: this.dayStamp,
+        config: FALLBACK_CONFIG,
+      });
+    } else {
+      this.scene.start('Game', { config: FALLBACK_CONFIG });
+    }
   }
 }
