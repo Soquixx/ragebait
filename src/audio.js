@@ -164,3 +164,17 @@ export function sfxWave() {
   tone(300, 0.3, { type: 'sawtooth', vol: 0.14, slideTo: 620 });
   tone(150, 0.32, { type: 'square', vol: 0.1, delay: 0.12, slideTo: 520 });
 }
+
+// Bad tap: a short low buzz.
+export function sfxDeny() {
+  tone(190, 0.1, { type: 'square', vol: 0.09, slideTo: 120 });
+  tone(130, 0.14, { type: 'square', vol: 0.07, delay: 0.06, slideTo: 90 });
+}
+
+// A liar expands: rubbery slide up, then a cheeky two-note pop.
+export function sfxGrow() {
+  tone(180, 0.3, { type: 'sawtooth', vol: 0.12, slideTo: 520 });
+  noiseBurst(0.16, 0.12, 0, 1400);
+  tone(620, 0.12, { type: 'triangle', vol: 0.16, delay: 0.26, slideTo: 900 });
+  tone(880, 0.16, { type: 'triangle', vol: 0.14, delay: 0.36, slideTo: 1240 });
+}

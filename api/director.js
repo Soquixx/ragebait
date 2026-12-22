@@ -3,40 +3,42 @@ const GROQ_URL = process.env.GROQ_API_URL || 'https://api.groq.com/openai/v1/cha
 // GROQ_MODEL can still override this, but a removed model falls back to DEFAULT_MODEL once.
 const DEFAULT_MODEL = 'openai/gpt-oss-20b';
 const GROQ_MODEL = process.env.GROQ_MODEL || DEFAULT_MODEL;
-const TIMEOUT_MS = 2000;
-const TAUNT_MAX = 90;
-
-const FALLBACK = {
-  enemy_speed: 1,
-  spawn_rate: 1,
-  chest_count: 2,
-  taunt: 'Back for more? The Deadline is still laughing.',
-};
+// Kept under the client's 2 second timeout so a slow model can still answer.
+const TIMEOUT_MS = 1800;
 
 const LIMITS = {
-  enemy_speed: { min: 0.75, max: 1.5, fallback: 1 },
-  spawn_rate: { min: 0.5, max: 1.75, fallback: 1 },
-  chest_count: { min: 1, max: 4, fallback: 2 },
+  theme: 24,
+  name: 16,
+  namesMin: 2,
+  namesMax: 4,
+  roast: 120,
+  liar_growth: { min: 1, max: 3, fallback: 1 },
+  liar_count: { min: 2, max: 4, fallback: 2 },
+};
+
+const FALLBACK = {
+  theme: 'Deadline Week',
+  block_names: ['Physics', 'Maths', 'Chem'],
+  liar_growth: 1,
+  liar_count: 2,
+  roast: 'The reels thank you for your time. Same exam, same tricks.',
 };
 
 const SYSTEM_PROMPT = [
-  'You are the Dungeon Director for RAGEBAIT, a top-down arcade game.',
-  'A student grabs study items in a dungeon of distractions. One touch from a distraction ends the run.',
-  'Fake bait looks almost like a study item. Grabbing it breaks the combo and spawns a swarm.',
-  'crystals_collected is the number of study items grabbed. bait_taken is the number of fake baits grabbed. chests_opened is always 0.',
-  'Read the run summary and tune the NEXT run.',
+  'You are the Director for RAGEBAIT, a daily puzzle called Plan your exam day. Some blocks lie.',
+  'A student places hourly study blocks and life blocks on a 12-hour day grid (8AM to 8PM, 4 columns by 3 rows, with College and Lunch pre-locked).',
+  'Some life blocks are liars: they claim 1 hour, but when the day is locked in they grow longer and crush study blocks next to them. A crushed block goes back to the tray and costs a star.',
+  'The player gets 4 lock-in attempts in total and 1 to 3 stars by number of attempts.',
+  'Read the run summary (attempts, worst_liar, crushes, time_taken, stars, outcome, mode) and tune the NEXT puzzle.',
   'Reply with one JSON object only, with exactly these keys:',
-  'enemy_speed: number from 0.75 to 1.5 (multiplier on distraction movement speed).',
-  'spawn_rate: number from 0.5 to 1.75 (higher means distractions arrive faster during the run).',
-  'chest_count: integer from 1 to 4. The simplified game no longer uses it, but always send the key.',
-  'taunt: a short playful mocking line about study items, fake bait or distractions, under 90 characters. Do not mention a boss or a deadline. No slurs, no hate, no threats of real harm.',
-  'Difficulty rules:',
-  'The run always ends in knockout. If crystals_collected is 6 or more, the player did well: make the next run harder.',
-  'Harder means enemy_speed 1.2 to 1.5, spawn_rate 1.25 to 1.75.',
-  'If crystals_collected is 3 or less: make the next run easier.',
-  'Easier means enemy_speed 0.75 to 0.95, spawn_rate 0.5 to 0.8.',
-  'A high bait_taken value means the player was reckless. Mention it in the taunt.',
-  'Never ignore the outcome: a loss must never make the next run harder.',
+  'theme: a short funny exam-day theme name, 2 to 4 words, under 24 characters.',
+  'block_names: an array of 2 to 4 study subject names for the next puzzle, each under 16 characters.',
+  'liar_growth: integer from 1 to 3. Extra hours a liar grows on top of the 1 hour it claims.',
+  'liar_count: integer from 2 to 4. How many liar blocks are in the next puzzle.',
+  'roast: a short playful roast of the player about lying blocks, study or distractions, under 120 characters. No slurs, no hate, no threats of real harm.',
+  'If outcome is lose, or attempts is 3 or more: be gentle, use liar_count 2 and liar_growth 1 or 2.',
+  'If outcome is win and attempts is 1: be harsher, use liar_count 3 or 4 and liar_growth 2 or 3.',
+  'If worst_liar is not none, mention that liar by name in the roast.',
 ].join(' ');
 
 function toNumber(value, fallback) {
@@ -46,41 +48,63 @@ function toNumber(value, fallback) {
   return Number.isFinite(n) ? n : fallback;
 }
 
-function clampConfig(raw) {
-  const src = raw && typeof raw === 'object' ? raw : {};
-  const out = {};
+function cleanText(value, max) {
+  if (typeof value !== 'string') return '';
+  return value
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, max)
+    .trim();
+}
 
-  for (const key of Object.keys(LIMITS)) {
-    const lim = LIMITS[key];
-    let n = toNumber(src[key], lim.fallback);
-    n = Math.min(lim.max, Math.max(lim.min, n));
-    out[key] = key === 'chest_count' ? Math.round(n) : Math.round(n * 100) / 100;
+function clampInt(value, lim) {
+  const n = toNumber(value, lim.fallback);
+  return Math.min(lim.max, Math.max(lim.min, Math.round(n)));
+}
+
+function clampDirector(raw) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+
+  const theme = cleanText(src.theme, LIMITS.theme) || FALLBACK.theme;
+
+  let names = [];
+  if (Array.isArray(src.block_names)) {
+    names = src.block_names.map((n) => cleanText(n, LIMITS.name)).filter(Boolean);
+    const seen = new Set();
+    names = names.filter((n) => {
+      const k = n.toLowerCase();
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+    names = names.slice(0, LIMITS.namesMax);
   }
+  if (names.length < LIMITS.namesMin) names = FALLBACK.block_names.slice();
 
-  let taunt = '';
-  if (typeof src.taunt === 'string') {
-    taunt = src.taunt
-      .replace(/[\u0000-\u001f\u007f]+/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-  }
-  if (taunt.length > TAUNT_MAX) taunt = taunt.slice(0, TAUNT_MAX).trim();
-  out.taunt = taunt || FALLBACK.taunt;
+  const roast = cleanText(src.roast, LIMITS.roast) || FALLBACK.roast;
 
-  return out;
+  return {
+    theme,
+    block_names: names,
+    liar_growth: clampInt(src.liar_growth, LIMITS.liar_growth),
+    liar_count: clampInt(src.liar_count, LIMITS.liar_count),
+    roast,
+  };
 }
 
 function cleanSummary(body) {
-  const b = body && typeof body === 'object' ? body : {};
+  const b = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
   const num = (v, max) => Math.min(max, Math.max(0, toNumber(v, 0)));
   return {
-    time_survived: Math.round(num(b.time_survived, 600)),
-    damage_taken: Math.round(num(b.damage_taken, 100)),
-    chests_opened: Math.round(num(b.chests_opened, 20)),
-    crystals_collected: Math.round(num(b.crystals_collected, 10)),
-    bait_taken: Math.round(num(b.bait_taken, 100)),
-    score: Math.round(num(b.score, 1000000)),
-    outcome: typeof b.outcome === 'string' ? b.outcome.slice(0, 20) : 'unknown',
+    attempts: Math.round(num(b.attempts, 50)),
+    failed_lock_ins: Math.round(num(b.failed_lock_ins, 50)),
+    worst_liar: cleanText(b.worst_liar, 30) || 'none',
+    crushes: Math.round(num(b.crushes, 100)),
+    time_taken: Math.round(num(b.time_taken, 100000)),
+    stars: Math.round(num(b.stars, 3)),
+    outcome: b.outcome === 'win' ? 'win' : 'lose',
+    mode: b.mode === 'daily' ? 'daily' : 'random',
   };
 }
 
@@ -150,7 +174,7 @@ async function callGroq(summary, apiKey, model) {
   try {
     const body = {
       model,
-      temperature: 0.8,
+      temperature: 0.9,
       max_tokens: 600,
       response_format: { type: 'json_object' },
       messages: [
@@ -253,15 +277,12 @@ export default async function handler(req, res) {
       );
     } else {
       failure = attempt;
-      console.warn(
-        '[director] groq failed; using fallback',
-        JSON.stringify(attempt)
-      );
+      console.warn('[director] groq failed; using fallback', JSON.stringify(attempt));
     }
   }
 
   // Always answer with a valid, clamped config. ai_source tells the client where it came from.
-  const config = clampConfig(raw || FALLBACK);
+  const config = clampDirector(raw || FALLBACK);
   config.ai_source = aiSource;
   res.statusCode = 200;
   console.log(

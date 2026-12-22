@@ -1,24 +1,40 @@
-// Client side of the run director. It asks /api/director for the next run's
-// difficulty config and always clamps the answer. If anything fails it returns
-// the hardcoded fallback, so the game runs fine with no API at all.
+// Client side of the Director. It asks /api/director for the next puzzle theme
+// and always clamps the answer. If anything fails it rotates through 3
+// hardcoded Director configs, so the game runs fine with no API at all.
 
-export const FALLBACK_CONFIG = Object.freeze({
-  enemy_speed: 1,
-  spawn_rate: 1,
-  chest_count: 2,
-  taunt: 'Back for more? The internet is still laughing.',
-  ai_source: 'fallback',
-});
+export const FALLBACK_DIRECTORS = Object.freeze([
+  Object.freeze({
+    theme: 'Deadline Week',
+    block_names: ['Physics', 'Maths', 'Chem'],
+    liar_growth: 1,
+    liar_count: 2,
+    roast: 'You studied hard. The reels studied you harder.',
+    ai_source: 'fallback',
+  }),
+  Object.freeze({
+    theme: 'Group Chat GCSE',
+    block_names: ['Biology', 'History', 'English'],
+    liar_growth: 2,
+    liar_count: 2,
+    roast: '47 unread messages. You read every single one.',
+    ai_source: 'fallback',
+  }),
+  Object.freeze({
+    theme: 'One More Reel',
+    block_names: ['Maths', 'Chemistry', 'Physics'],
+    liar_growth: 1,
+    liar_count: 3,
+    roast: 'Just one reel, you said. The Director counted six.',
+    ai_source: 'fallback',
+  }),
+]);
 
 const TIMEOUT_MS = 2000;
-const TAUNT_MAX = 90;
-
-// Keep these ranges in sync with api/director.js.
-const LIMITS = {
-  enemy_speed: { min: 0.75, max: 1.5, fallback: 1 },
-  spawn_rate: { min: 0.5, max: 1.75, fallback: 1 },
-  chest_count: { min: 1, max: 4, fallback: 2 },
-};
+const THEME_MAX = 24;
+const NAME_MAX = 16;
+const NAMES_MAX = 4;
+const NAMES_MIN = 2;
+const ROAST_MAX = 120;
 
 function toNumber(value, fallback) {
   let n = NaN;
@@ -27,33 +43,57 @@ function toNumber(value, fallback) {
   return Number.isFinite(n) ? n : fallback;
 }
 
-export function clampConfig(raw) {
-  const src = raw && typeof raw === 'object' ? raw : {};
-  const out = {};
-
-  for (const key of Object.keys(LIMITS)) {
-    const lim = LIMITS[key];
-    let n = toNumber(src[key], lim.fallback);
-    n = Math.min(lim.max, Math.max(lim.min, n));
-    out[key] = key === 'chest_count' ? Math.round(n) : Math.round(n * 100) / 100;
-  }
-
-  let taunt = '';
-  if (typeof src.taunt === 'string') {
-    taunt = src.taunt
-      .replace(/[\u0000-\u001f\u007f]+/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-  }
-  if (taunt.length > TAUNT_MAX) taunt = taunt.slice(0, TAUNT_MAX).trim();
-  out.taunt = taunt || FALLBACK_CONFIG.taunt;
-  // Keep the source from the server so the UI can show AI versus fallback.
-  out.ai_source = src.ai_source === 'groq' ? 'groq' : 'fallback';
-
-  return out;
+function cleanText(value, max) {
+  if (typeof value !== 'string') return '';
+  return value
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, max)
+    .trim();
 }
 
-export async function requestDirector(summary) {
+function clampInt(value, min, max, fallback) {
+  const n = toNumber(value, fallback);
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+export function clampDirector(raw) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const base = FALLBACK_DIRECTORS[0];
+
+  const theme = cleanText(src.theme, THEME_MAX) || base.theme;
+
+  let names = [];
+  if (Array.isArray(src.block_names)) {
+    names = src.block_names.map((n) => cleanText(n, NAME_MAX)).filter(Boolean);
+    const seen = new Set();
+    names = names.filter((n) => {
+      const k = n.toLowerCase();
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+    names = names.slice(0, NAMES_MAX);
+  }
+  if (names.length < NAMES_MIN) names = base.block_names.slice();
+
+  return {
+    theme,
+    block_names: names,
+    liar_growth: clampInt(src.liar_growth, 1, 3, base.liar_growth),
+    liar_count: clampInt(src.liar_count, 2, 4, base.liar_count),
+    roast: cleanText(src.roast, ROAST_MAX) || base.roast,
+    ai_source: src.ai_source === 'groq' ? 'groq' : 'fallback',
+  };
+}
+
+export function fallbackDirector(index = 0) {
+  const pick = FALLBACK_DIRECTORS[((index % FALLBACK_DIRECTORS.length) + FALLBACK_DIRECTORS.length) % FALLBACK_DIRECTORS.length];
+  return { ...pick, block_names: [...pick.block_names] };
+}
+
+export async function requestDirector(summary, fallbackIndex = 0) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {
@@ -63,11 +103,11 @@ export async function requestDirector(summary) {
       body: JSON.stringify(summary),
       signal: controller.signal,
     });
-    if (!res.ok) return { ...FALLBACK_CONFIG };
+    if (!res.ok) return fallbackDirector(fallbackIndex);
     const data = await res.json();
-    return clampConfig(data);
+    return clampDirector(data);
   } catch (e) {
-    return { ...FALLBACK_CONFIG };
+    return fallbackDirector(fallbackIndex);
   } finally {
     clearTimeout(timer);
   }
