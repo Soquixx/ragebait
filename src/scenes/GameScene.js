@@ -42,6 +42,16 @@ const BOSS_SHOT_SPEED = 225;
 const BOSS_HP = 100;
 const BOSS_SLAM_DAMAGE = 25;
 const BEST_KEY = 'ragebait-best-score';
+const STUDY_ITEMS = ['Chapter 4', 'Formula sheet', 'Unit 2 notes'];
+const ENEMY_NAMES = [
+  { name: 'Reels', color: '#ff8fa3' },
+  { name: 'Group chat (47 unread)', color: '#ffd166' },
+  { name: 'Notification', color: '#66f6ff' },
+  { name: 'Just 5 more mins', color: '#ffe14d' },
+];
+const COMBO_WINDOW = 4000;
+const BAIT_RESPAWN_MS = 6000;
+const HUD_H = 64;
 
 const SPAWN = { x: 800, y: 950 };
 
@@ -89,6 +99,9 @@ export default class GameScene extends Phaser.Scene {
     // Run stats for the director summary.
     this.damageTaken = 0;
     this.chestsOpened = 0;
+    this.baitTaken = 0;
+    this.bait = null;
+    this.baitRespawnAt = 0;
     this.totalTime = ROUND_TIME;
     this.nextConfig = null;
     this.runToken = (this.runToken || 0) + 1;
@@ -104,6 +117,11 @@ export default class GameScene extends Phaser.Scene {
     this.speedUntil = 0;
     this.shieldUntil = 0;
     this.glows = [];
+    this.labels = [];
+    this.combo = 0;
+    this.comboUntil = 0;
+    this.bestCombo = 0;
+    this.enemyNameIndex = 0;
     this.chasers = [];
     this.zigzags = [];
     this.boss = null;
@@ -140,16 +158,19 @@ export default class GameScene extends Phaser.Scene {
     // Groups
     this.crystals = this.physics.add.group({ allowGravity: false, immovable: true });
     this.chests = this.physics.add.group({ allowGravity: false, immovable: true });
+    this.baits = this.physics.add.group({ allowGravity: false, immovable: true });
     this.enemies = this.physics.add.group({ allowGravity: false });
     this.bossShots = this.physics.add.group({ allowGravity: false });
 
-    // Placement order uses the seeded RNG: crystals, chests, then enemies.
+    // Placement order uses the seeded RNG: study items, chests, bait, then enemies.
     this.spawnCrystals();
     this.spawnChests();
+    this.spawnBait();
     this.spawnEnemies();
 
     this.physics.add.overlap(this.player, this.crystals, (p, crystal) => this.onCollect(crystal));
     this.physics.add.overlap(this.player, this.chests, (p, chest) => this.openChest(chest));
+    this.physics.add.overlap(this.player, this.baits, (p, bait) => this.onBait(bait));
     this.physics.add.overlap(this.player, this.enemies, (p, enemy) => this.onPlayerHit(enemy));
     this.physics.add.overlap(this.player, this.bossShots, (p, shot) => {
       if (this.onPlayerHit(shot)) shot.destroy();
@@ -267,21 +288,83 @@ export default class GameScene extends Phaser.Scene {
     this.glows = kept;
   }
 
-  floatText(x, y, msg, color, size = 24) {
+  floatText(x, y, msg, color, size = 24, pop = false) {
     const t = this.add
       .text(x, y, msg, { fontFamily: FONT, fontSize: `${size}px`, fontStyle: 'bold', color })
       .setOrigin(0.5)
       .setDepth(85);
-    t.setStroke('#0b0819', 5);
+    t.setStroke('#0b0819', pop ? 6 : 5);
+    if (pop) {
+      t.setScale(1.7);
+      this.tweens.add({ targets: t, scale: 1, duration: 240, ease: 'Back.easeOut' });
+    }
     this.tweens.add({
       targets: t,
-      y: y - 48,
+      y: y - (pop ? 66 : 48),
       alpha: 0,
-      duration: 1200,
+      delay: pop ? 260 : 0,
+      duration: pop ? 950 : 1200,
       ease: 'Cubic.easeOut',
       onComplete: () => t.destroy(),
     });
     return t;
+  }
+
+  // World labels for study items, distractions and bait. They follow their target and disappear with it.
+  addLabel(target, msg, color, oy = -44, size = 15) {
+    const t = this.add
+      .text(target.x, target.y + oy, msg, {
+        fontFamily: FONT,
+        fontSize: `${size}px`,
+        fontStyle: 'bold',
+        color,
+      })
+      .setOrigin(0.5, 1)
+      .setDepth(45);
+    t.setStroke('#0b0819', 5);
+    this.labels.push({ target, text: t, oy });
+    return t;
+  }
+
+  updateLabels() {
+    const kept = [];
+    for (const link of this.labels) {
+      if (!link.target.active) {
+        link.text.destroy();
+        continue;
+      }
+      link.text.setPosition(link.target.x, link.target.y + link.oy);
+      kept.push(link);
+    }
+    this.labels = kept;
+  }
+
+  nextEnemyName() {
+    const entry = ENEMY_NAMES[this.enemyNameIndex % ENEMY_NAMES.length];
+    this.enemyNameIndex += 1;
+    return entry;
+  }
+
+  // Quick pickups in a row build a combo and pay bonus score.
+  addCombo(x, y) {
+    const now = this.time.now;
+    this.combo = now <= this.comboUntil ? this.combo + 1 : 1;
+    this.comboUntil = now + COMBO_WINDOW;
+    if (this.combo > this.bestCombo) this.bestCombo = this.combo;
+    if (this.combo >= 2) {
+      const bonus = 100 * (this.combo - 1);
+      this.score += bonus;
+      this.floatText(x, y - 82, `COMBO ×${this.combo}!  +${bonus}`, '#ffd166', 28, true);
+      sfxScore();
+      return bonus;
+    }
+    return 0;
+  }
+
+  breakCombo(x, y) {
+    if (this.combo >= 2) this.floatText(x, y - 82, 'COMBO BROKEN', '#ff4d6d', 24, true);
+    this.combo = 0;
+    this.comboUntil = 0;
   }
 
   // Finds a random point that is inside the arena and not inside or too close to a wall.
@@ -326,9 +409,11 @@ export default class GameScene extends Phaser.Scene {
       crystal.body.setSize(30, 42, true);
       crystal.body.setAllowGravity(false);
       crystal.body.setImmovable(true);
+      crystal.setData('name', STUDY_ITEMS[i % STUDY_ITEMS.length]);
       this.crystals.add(crystal);
 
       this.addGlow('glow-cyan', crystal, 0, 0, 1.35, 0.75, 5).pulse = 0.16;
+      this.addLabel(crystal, STUDY_ITEMS[i % STUDY_ITEMS.length], '#a6fbff', -50, 16);
       this.tweens.add({
         targets: crystal,
         y: p.y - 8,
@@ -377,6 +462,55 @@ export default class GameScene extends Phaser.Scene {
     }
   }
 
+  spawnBait() {
+    const avoid = [{ x: SPAWN.x, y: SPAWN.y, dist: 260 }];
+    for (const c of this.crystals.getChildren()) if (c.active) avoid.push({ x: c.x, y: c.y, dist: 140 });
+    for (const c of this.chests.getChildren()) if (c.active) avoid.push({ x: c.x, y: c.y, dist: 140 });
+    const p = this.pickOpenPoint(avoid, 200, 60);
+
+    const bait = this.physics.add.image(p.x, p.y, 'bait').setDepth(20);
+    bait.body.setSize(44, 44, true);
+    bait.body.setAllowGravity(false);
+    bait.body.setImmovable(true);
+    this.baits.add(bait);
+    this.bait = bait;
+
+    this.addGlow('glow-gold', bait, 0, 0, 1.7, 0.85, 5).pulse = 0.22;
+    this.addLabel(bait, 'FREE DOUBLE POINTS', '#ffe14d', -46, 17);
+    this.tweens.add({
+      targets: bait,
+      scaleX: 1.12,
+      scaleY: 1.12,
+      duration: 520,
+      yoyo: true,
+      repeat: -1,
+      ease: 'Sine.easeInOut',
+    });
+  }
+
+  onBait(bait) {
+    if (this.finished || !bait.active) return;
+    const x = bait.x;
+    const y = bait.y;
+    bait.disableBody(true, true);
+    bait.destroy();
+    this.bait = null;
+    this.baitTaken += 1;
+    this.baitRespawnAt = this.time.now + BAIT_RESPAWN_MS;
+
+    this.breakCombo(x, y);
+    this.cameras.main.shake(360, 0.022);
+    this.cameras.main.flash(150, 255, 45, 80);
+    this.burstPurple.emitParticleAt(x, y, 30);
+    this.burstRed.emitParticleAt(x, y, 20);
+    this.floatText(x, y - 50, 'BAIT! +2 DISTRACTIONS', '#ff4d6d', 28, true);
+    this.floatText(x, y - 84, 'FREE DOUBLE POINTS WAS A LIE', '#ffd166', 17);
+    this.spawnExtraEnemy();
+    this.spawnExtraEnemy();
+    sfxTrap();
+    this.updateHud();
+  }
+
   addChaser(x, y) {
     const chaser = this.physics.add.image(x, y, 'chaser').setDepth(21);
     chaser.body.setSize(38, 38, true);
@@ -386,6 +520,9 @@ export default class GameScene extends Phaser.Scene {
     this.chasers.push(chaser);
     this.addGlow('glow-red', chaser, 0, 2, 1.2, 0.6, 6);
     this.makeTrail(chaser, 0xff355c, 70, 0.5, 0.8);
+    const tag = this.nextEnemyName();
+    chaser.setData('name', tag.name);
+    this.addLabel(chaser, tag.name, tag.color, -42, 16);
     return chaser;
   }
 
@@ -400,6 +537,9 @@ export default class GameScene extends Phaser.Scene {
     this.zigzags.push(z);
     this.addGlow('glow-gold', z, 0, 0, 1.05, 0.55, 6).pulse = 0.12;
     this.makeTrail(z, 0xffd60a, 45, 0.4, 0.7);
+    const tag = this.nextEnemyName();
+    z.setData('name', tag.name);
+    this.addLabel(z, tag.name, tag.color, -42, 16);
     return z;
   }
 
@@ -447,30 +587,37 @@ export default class GameScene extends Phaser.Scene {
   }
 
   buildHud() {
-    this.add.rectangle(0, 0, VIEW_W, 62, 0x070514, 0.6).setOrigin(0).setScrollFactor(0).setDepth(110);
+    // Opaque bar: walls and pickups can never show through the HUD.
+    this.add.rectangle(0, 0, VIEW_W, HUD_H, 0x070514, 1).setOrigin(0).setScrollFactor(0).setDepth(110);
+    this.add.rectangle(0, HUD_H, VIEW_W, 2, 0x6a58ff, 0.55).setOrigin(0).setScrollFactor(0).setDepth(111);
 
     this.heartsText = this.add
-      .text(24, 14, '', { fontFamily: FONT, fontSize: '32px', fontStyle: 'bold', color: '#ff4d6d' })
+      .text(20, 16, '', { fontFamily: FONT, fontSize: '28px', fontStyle: 'bold', color: '#ff4d6d' })
       .setScrollFactor(0)
       .setDepth(120);
     this.crystalsText = this.add
-      .text(148, 17, '', { fontFamily: FONT, fontSize: '26px', fontStyle: 'bold', color: '#66f6ff' })
+      .text(205, 20, '', { fontFamily: FONT, fontSize: '21px', fontStyle: 'bold', color: '#66f6ff' })
       .setScrollFactor(0)
       .setDepth(120);
     this.timerText = this.add
-      .text(VIEW_W / 2, 12, '', { fontFamily: FONT, fontSize: '32px', fontStyle: 'bold', color: '#ffffff' })
+      .text(VIEW_W / 2, 14, '', { fontFamily: FONT, fontSize: '30px', fontStyle: 'bold', color: '#ffffff' })
       .setOrigin(0.5, 0)
       .setScrollFactor(0)
       .setDepth(120);
     this.scoreText = this.add
-      .text(VIEW_W - 20, 18, '', { fontFamily: FONT, fontSize: '22px', fontStyle: 'bold', color: '#ffd166' })
+      .text(VIEW_W - 20, 10, '', { fontFamily: FONT, fontSize: '20px', fontStyle: 'bold', color: '#ffd166' })
+      .setOrigin(1, 0)
+      .setScrollFactor(0)
+      .setDepth(120);
+    this.baitText = this.add
+      .text(VIEW_W - 20, 35, '', { fontFamily: FONT, fontSize: '15px', fontStyle: 'bold', color: '#ff8fa3' })
       .setOrigin(1, 0)
       .setScrollFactor(0)
       .setDepth(120);
 
     // Buff timers, top-left under the HUD bar.
     this.buffText = this.add
-      .text(24, 72, '', { fontFamily: FONT, fontSize: '17px', fontStyle: 'bold', color: '#ffe14d' })
+      .text(24, 74, '', { fontFamily: FONT, fontSize: '17px', fontStyle: 'bold', color: '#ffe14d' })
       .setScrollFactor(0)
       .setDepth(120);
 
@@ -501,7 +648,7 @@ export default class GameScene extends Phaser.Scene {
       .setVisible(false);
 
     this.hintText = this.add
-      .text(VIEW_W / 2, VIEW_H - 12, 'WASD / ARROWS to move   ·   Grab 3 knowledge crystals before the deadline   ·   Chests are a gamble', {
+      .text(VIEW_W / 2, VIEW_H - 12, 'WASD / ARROWS to move   ·   Grab 3 study items   ·   Chests and FREE DOUBLE POINTS are bait', {
         fontFamily: FONT,
         fontSize: '15px',
         color: '#b9b3e6',
@@ -527,9 +674,10 @@ export default class GameScene extends Phaser.Scene {
     this.heartsText.setText('♥ '.repeat(this.health) + '♡ '.repeat(Math.max(0, MAX_HEALTH - this.health)));
     this.crystalsText.setText('◆ '.repeat(this.collected) + '◇ '.repeat(CRYSTAL_COUNT - this.collected) + ` ${this.collected}/${CRYSTAL_COUNT}`);
     const t = Math.max(0, this.timeLeft);
-    this.timerText.setText(`TIME ${t.toFixed(1)}`);
+    this.timerText.setText(`EXAM IN ${t.toFixed(1)}`);
     this.timerText.setColor(t > 15 ? '#ffffff' : t > 7 ? '#ffd166' : '#ff4d6d');
     this.scoreText.setText(`SCORE ${this.score}   BEST ${Math.max(this.best, this.score)}`);
+    this.baitText.setText(`BAIT TAKEN ${this.baitTaken}`);
 
     const parts = [];
     if (time < this.speedUntil) parts.push(`SPEED ${((this.speedUntil - time) / 1000).toFixed(1)}s`);
@@ -565,6 +713,7 @@ export default class GameScene extends Phaser.Scene {
 
   update(time, delta) {
     this.updateGlows(time);
+    this.updateLabels();
 
     if (this.finished) return;
 
@@ -652,13 +801,20 @@ export default class GameScene extends Phaser.Scene {
       z.setAngle(time * 0.25 + i * 90);
     }
 
+    // Combo expiry and a fresh bait pickup while the arena is not too crowded.
+    if (this.combo > 0 && time > this.comboUntil) this.combo = 0;
+    if (!this.bait && this.baitRespawnAt && time >= this.baitRespawnAt) {
+      this.baitRespawnAt = 0;
+      if (this.countMinions() < MAX_EXTRA_ENEMIES) this.spawnBait();
+    }
+
     // Reinforcements arrive at the rate set by the run director.
     this.reinforceTimer -= delta;
     if (this.reinforceTimer <= 0) {
       this.reinforceTimer += this.reinforceEvery;
       if (this.countMinions() < MAX_EXTRA_ENEMIES) {
         const extra = this.spawnExtraEnemy();
-        this.floatText(extra.x, extra.y - 42, 'REINFORCEMENT!', '#ff8fa3', 20);
+        this.floatText(extra.x, extra.y - 70, 'DISTRACTION INCOMING!', '#ff8fa3', 20);
         this.burstPurple.emitParticleAt(extra.x, extra.y, 12);
       }
     }
@@ -689,6 +845,7 @@ export default class GameScene extends Phaser.Scene {
     chest.setTexture('chest-open');
     chest.setScale(1, 1);
     this.burstGold.emitParticleAt(x, y, 16);
+    this.cameras.main.shake(140, 0.008);
     sfxChest();
 
     if (outcome === 'powerup') {
@@ -706,20 +863,23 @@ export default class GameScene extends Phaser.Scene {
       this.applyBuffsVisual();
       this.burstCyan.emitParticleAt(x, y, 20);
       this.floatText(x, y - 76, 'LUCKY CHEST', '#7dffb2', 15);
+      this.addCombo(x, y);
       sfxPowerup();
     } else if (outcome === 'score') {
       const bonus = this.rng.between(3, 8) * 100;
       this.score += bonus;
       this.burstGold.emitParticleAt(x, y, 24);
       this.floatText(x, y - 44, `+${bonus} SCORE`, '#ffd166', 28);
+      this.addCombo(x, y);
       sfxScore();
     } else {
       // Trap. If the arena is already crowded, pay score instead so it stays fair.
+      this.breakCombo(x, y);
       if (this.countMinions() <= MAX_EXTRA_ENEMIES - 2) {
         this.burstPurple.emitParticleAt(x, y, 28);
         this.burstRed.emitParticleAt(x, y, 14);
-        this.cameras.main.shake(240, 0.012);
-        this.floatText(x, y - 44, 'TRAP! +2 ENEMIES', '#ff4d6d', 28);
+        this.cameras.main.shake(320, 0.02);
+        this.floatText(x, y - 44, 'TRAP! +2 DISTRACTIONS', '#ff4d6d', 28, true);
         this.spawnExtraEnemy();
         this.spawnExtraEnemy();
         sfxTrap();
@@ -768,7 +928,7 @@ export default class GameScene extends Phaser.Scene {
     this.hintText.setText('BAIT THE DEADLINE INTO A WALL TO CRACK IT   ·   Dodge the red shards');
     this.hintText.setColor('#ffb3c0');
 
-    this.cameras.main.shake(420, 0.016);
+    this.cameras.main.shake(520, 0.022);
     this.cameras.main.flash(240, 255, 45, 80);
     this.burstRed.emitParticleAt(p.x, p.y, 36);
     this.floatText(this.player.x, this.player.y - 64, `+${BOSS_OVERTIME}s OVERTIME!`, '#66f6ff', 26);
@@ -944,7 +1104,7 @@ export default class GameScene extends Phaser.Scene {
     b.hp = Math.max(0, b.hp - BOSS_SLAM_DAMAGE);
     this.score += 200;
 
-    this.cameras.main.shake(260, 0.018);
+    this.cameras.main.shake(320, 0.026);
     this.cameras.main.flash(140, 255, 210, 90);
     this.burstGold.emitParticleAt(s.x, s.y, 26);
     this.burstRed.emitParticleAt(s.x, s.y, 14);
@@ -1002,7 +1162,7 @@ export default class GameScene extends Phaser.Scene {
     this.updateBossBar();
 
     this.score += 2000;
-    this.cameras.main.shake(420, 0.022);
+    this.cameras.main.shake(540, 0.03);
     this.cameras.main.flash(240, 255, 240, 200);
     this.floatText(x, y - 40, 'DEADLINE DEFEATED! +2000', '#ffd166', 30);
     this.hintText.setText('You beat the Deadline!');
@@ -1017,6 +1177,7 @@ export default class GameScene extends Phaser.Scene {
     if (this.finished || !crystal.active) return;
     const x = crystal.x;
     const y = crystal.y;
+    const name = crystal.getData('name') || 'Study item';
     crystal.disableBody(true, true);
     crystal.destroy();
 
@@ -1026,6 +1187,9 @@ export default class GameScene extends Phaser.Scene {
     this.burstCyan.emitParticleAt(x, y, 24);
     this.burstGold.emitParticleAt(x, y, 10);
     this.cameras.main.flash(110, 70, 200, 255);
+    this.cameras.main.shake(130, 0.008);
+    this.floatText(x, y - 50, `+500  ${name}`, '#66f6ff', 24, true);
+    this.addCombo(x, y);
     this.updateHud();
 
     if (this.collected >= CRYSTAL_COUNT && !this.boss) {
@@ -1053,7 +1217,7 @@ export default class GameScene extends Phaser.Scene {
       const ang = Phaser.Math.Angle.Between(enemy.x, enemy.y, player.x, player.y);
       player.setVelocity(Math.cos(ang) * 300, Math.sin(ang) * 300);
       this.burstCyan.emitParticleAt(player.x, player.y, 12);
-      this.cameras.main.shake(90, 0.005);
+      this.cameras.main.shake(110, 0.008);
       this.floatText(player.x, player.y - 46, 'BLOCKED', '#66f6ff', 18);
       sfxBlock();
       return false;
@@ -1063,13 +1227,14 @@ export default class GameScene extends Phaser.Scene {
     this.damageTaken += 1;
     this.invulnUntil = now + 1300;
     this.knockbackUntil = now + 180;
+    this.breakCombo(player.x, player.y);
 
     // Knockback away from the enemy
     const ang = Phaser.Math.Angle.Between(enemy.x, enemy.y, player.x, player.y);
     player.setVelocity(Math.cos(ang) * 430, Math.sin(ang) * 430);
 
     // Feedback: shake, flash, particles, blink, sound
-    this.cameras.main.shake(200, 0.014);
+    this.cameras.main.shake(280, 0.024);
     this.cameras.main.flash(180, 255, 45, 80);
     this.burstRed.emitParticleAt(player.x, player.y, 22);
     this.tweens.add({ targets: player, alpha: 0.3, duration: 100, yoyo: true, repeat: 5, onComplete: () => player.setAlpha(1) });
@@ -1104,7 +1269,7 @@ export default class GameScene extends Phaser.Scene {
       sfxWin();
     } else {
       this.burstRed.emitParticleAt(player.x, player.y, 36);
-      this.cameras.main.shake(320, 0.02);
+      this.cameras.main.shake(460, 0.028);
       sfxLose();
     }
 
@@ -1124,6 +1289,7 @@ export default class GameScene extends Phaser.Scene {
       damage_taken: this.damageTaken,
       chests_opened: this.chestsOpened,
       crystals_collected: this.collected,
+      bait_taken: this.baitTaken,
       outcome: win ? 'victory' : reason === 'time' ? 'timeout' : 'knockout',
       score: this.score,
     };
@@ -1140,19 +1306,36 @@ export default class GameScene extends Phaser.Scene {
     });
   }
 
+  buildRoast(win) {
+    const n = this.baitTaken;
+    const c = this.collected;
+    const times = n === 1 ? 'once' : `${n} times`;
+    const lossLines = [
+      `You collected ${c} of ${CRYSTAL_COUNT} crystals and took the bait ${times}. The exam is not impressed.`,
+      `Bait taken: ${n}. Crystals collected: ${c}/${CRYSTAL_COUNT}. Bold strategy. Terrible result.`,
+      `You collected ${c} crystals, took the bait ${times}, and still called it "studying".`,
+      `Bait taken ${n}, crystals collected ${c}. The internet ate your study time and asked for seconds.`,
+    ];
+    const winLines = [
+      `You collected ${CRYSTAL_COUNT} crystals and took the bait ${times}. A pass is a pass.`,
+      `Bait taken: ${n}. Crystals collected: ${CRYSTAL_COUNT}/${CRYSTAL_COUNT}. You studied... eventually.`,
+    ];
+    return this.rng.pick(win ? winLines : lossLines);
+  }
+
   showOverlay(win, reason, newBest) {
     const accent = win ? 0x5ff6ff : 0xff4d6d;
     const accentCss = win ? '#5ff6ff' : '#ff4d6d';
 
-    this.add.rectangle(0, 0, VIEW_W, VIEW_H, 0x05030f, 0.8).setOrigin(0).setScrollFactor(0).setDepth(150);
+    this.add.rectangle(0, 0, VIEW_W, VIEW_H, 0x05030f, 0.82).setOrigin(0).setScrollFactor(0).setDepth(150);
 
-    const panel = this.add.rectangle(VIEW_W / 2, 300, 680, 540, 0x140f2e, 0.97);
+    const panel = this.add.rectangle(VIEW_W / 2, 300, 720, 568, 0x140f2e, 0.98);
     panel.setStrokeStyle(3, accent, 0.95).setScrollFactor(0).setDepth(151);
 
     const title = this.add
-      .text(VIEW_W / 2, 112, win ? 'VICTORY!' : 'GAME OVER', {
+      .text(VIEW_W / 2, 64, win ? 'VICTORY!' : 'GAME OVER', {
         fontFamily: FONT,
-        fontSize: '68px',
+        fontSize: '56px',
         fontStyle: 'bold',
         color: accentCss,
       })
@@ -1163,30 +1346,44 @@ export default class GameScene extends Phaser.Scene {
 
     let subtitleText;
     if (win) subtitleText = 'The Deadline missed its own deadline. You win!';
-    else if (reason === 'time') subtitleText = 'The deadline ran out. The distractions win... this time.';
+    else if (reason === 'time') subtitleText = 'The exam started without you. The distractions win... this time.';
     else subtitleText = 'The distractions knocked you out. Rage and retry!';
 
     this.add
-      .text(VIEW_W / 2, 176, subtitleText, {
+      .text(VIEW_W / 2, 110, subtitleText, {
         fontFamily: FONT,
-        fontSize: '19px',
+        fontSize: '17px',
         color: '#d9d4ff',
         align: 'center',
-        wordWrap: { width: 580 },
+        wordWrap: { width: 640 },
+      })
+      .setOrigin(0.5)
+      .setScrollFactor(0)
+      .setDepth(152);
+
+    // Roast line: always mentions bait taken and crystals collected.
+    this.add
+      .text(VIEW_W / 2, 148, this.buildRoast(win), {
+        fontFamily: FONT,
+        fontSize: '17px',
+        fontStyle: 'bold italic',
+        color: '#ffd166',
+        align: 'center',
+        wordWrap: { width: 650 },
       })
       .setOrigin(0.5)
       .setScrollFactor(0)
       .setDepth(152);
 
     const scoreLine = win
-      ? `Score: ${this.score}   (crystals + boss + time bonus + health bonus)`
+      ? `Score: ${this.score}   (study items + boss + time bonus + health bonus)`
       : `Score: ${this.score}`;
     const bestLine = newBest ? `Best: ${this.best}   ★ NEW BEST! ★` : `Best: ${this.best}`;
 
     this.add
-      .text(VIEW_W / 2, 224, scoreLine, {
+      .text(VIEW_W / 2, 198, scoreLine, {
         fontFamily: FONT,
-        fontSize: '21px',
+        fontSize: '20px',
         fontStyle: 'bold',
         color: '#ffd166',
       })
@@ -1195,9 +1392,9 @@ export default class GameScene extends Phaser.Scene {
       .setDepth(152);
 
     this.add
-      .text(VIEW_W / 2, 258, bestLine, {
+      .text(VIEW_W / 2, 226, bestLine, {
         fontFamily: FONT,
-        fontSize: '21px',
+        fontSize: '19px',
         fontStyle: 'bold',
         color: newBest ? '#7dffb2' : '#b9b3e6',
       })
@@ -1205,28 +1402,28 @@ export default class GameScene extends Phaser.Scene {
       .setScrollFactor(0)
       .setDepth(152);
 
-    const bossLine = this.boss ? 'Boss: The Deadline is still ticking' : win ? 'Boss: The Deadline defeated' : 'Boss: not defeated';
+    const bossLine = this.boss ? 'Boss: still ticking' : win ? 'Boss: defeated' : 'Boss: not defeated';
     const shownHealth = `${this.health}/${Math.max(MAX_HEALTH, this.health)}`;
     this.add
-      .text(VIEW_W / 2, 290, `Crystals: ${this.collected}/${CRYSTAL_COUNT}    Health: ${shownHealth}    ${bossLine}`, {
+      .text(VIEW_W / 2, 256, `Study items: ${this.collected}/${CRYSTAL_COUNT}   ·   Bait taken: ${this.baitTaken}   ·   Health: ${shownHealth}   ·   ${bossLine}`, {
         fontFamily: FONT,
-        fontSize: '16px',
+        fontSize: '15px',
         color: '#b9b3e6',
       })
       .setOrigin(0.5)
       .setScrollFactor(0)
       .setDepth(152);
 
-    this.add.rectangle(VIEW_W / 2, 312, 580, 1, accent, 0.35).setScrollFactor(0).setDepth(152);
+    this.add.rectangle(VIEW_W / 2, 280, 620, 1, accent, 0.35).setScrollFactor(0).setDepth(152);
 
     // Restart button
-    const btn = this.add.rectangle(VIEW_W / 2, 358, 300, 56, accent, 0.16).setScrollFactor(0).setDepth(152);
+    const btn = this.add.rectangle(VIEW_W / 2, 322, 300, 52, accent, 0.16).setScrollFactor(0).setDepth(152);
     btn.setStrokeStyle(3, accent, 1);
     btn.setInteractive({ useHandCursor: true });
     this.add
-      .text(VIEW_W / 2, 358, 'RESTART  (R)', {
+      .text(VIEW_W / 2, 322, 'RESTART  (R)', {
         fontFamily: FONT,
-        fontSize: '25px',
+        fontSize: '24px',
         fontStyle: 'bold',
         color: '#ffffff',
       })
@@ -1242,9 +1439,9 @@ export default class GameScene extends Phaser.Scene {
     });
 
     this.add
-      .text(VIEW_W / 2, 398, 'or press R to restart instantly', {
+      .text(VIEW_W / 2, 358, 'or press R to restart instantly', {
         fontFamily: FONT,
-        fontSize: '15px',
+        fontSize: '14px',
         color: '#8f88c7',
       })
       .setOrigin(0.5)
@@ -1252,38 +1449,49 @@ export default class GameScene extends Phaser.Scene {
       .setDepth(152);
 
     this.add
-      .text(VIEW_W / 2, 428, `Run seed: ${this.seed}   ·   add ?seed=${this.seed} to the URL to replay this run`, {
+      .text(VIEW_W / 2, 382, `Run seed: ${this.seed}   ·   add ?seed=${this.seed} to the URL to replay this run`, {
         fontFamily: FONT,
-        fontSize: '14px',
+        fontSize: '13px',
         color: '#6f68a8',
       })
       .setOrigin(0.5)
       .setScrollFactor(0)
       .setDepth(152);
 
-    this.add.rectangle(VIEW_W / 2, 450, 580, 1, accent, 0.2).setScrollFactor(0).setDepth(152);
+    this.add.rectangle(VIEW_W / 2, 400, 620, 1, accent, 0.2).setScrollFactor(0).setDepth(152);
 
     // Run director: taunt and the next run's settings.
-    this.tauntText = this.add
-      .text(VIEW_W / 2, 482, 'The Director is sizing up your run...', {
+    this.add
+      .text(VIEW_W / 2, 416, 'RUN DIRECTOR', {
         fontFamily: FONT,
-        fontSize: '18px',
+        fontSize: '13px',
+        fontStyle: 'bold',
+        color: '#8f88c7',
+      })
+      .setOrigin(0.5)
+      .setScrollFactor(0)
+      .setDepth(152);
+
+    this.tauntText = this.add
+      .text(VIEW_W / 2, 448, 'The Director is sizing up your run...', {
+        fontFamily: FONT,
+        fontSize: '17px',
         fontStyle: 'bold italic',
         color: '#ffb3c0',
         align: 'center',
-        wordWrap: { width: 600 },
+        wordWrap: { width: 640 },
       })
       .setOrigin(0.5)
       .setScrollFactor(0)
       .setDepth(152);
 
     this.planText = this.add
-      .text(VIEW_W / 2, 534, 'Next-run settings load in a moment.', {
+      .text(VIEW_W / 2, 520, 'Next-run settings load in a moment.', {
         fontFamily: FONT,
         fontSize: '14px',
         color: '#9d95d8',
         align: 'center',
-        wordWrap: { width: 610 },
+        wordWrap: { width: 650 },
       })
       .setOrigin(0.5)
       .setScrollFactor(0)
