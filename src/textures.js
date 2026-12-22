@@ -254,6 +254,30 @@ function createDeadline(scene, g) {
   g.generateTexture('deadline', 96, 96);
 }
 
+function createBait(scene) {
+  const size = 64;
+  const tex = scene.textures.createCanvas('bait', size, size);
+  const ctx = tex.context;
+  const c = size / 2;
+  const grad = ctx.createRadialGradient(c - 8, c - 10, 2, c, c, 28);
+  grad.addColorStop(0, '#fffbe0');
+  grad.addColorStop(0.45, '#ffe14d');
+  grad.addColorStop(1, '#d98a00');
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.arc(c, c, 28, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.lineWidth = 4;
+  ctx.strokeStyle = '#7a4a00';
+  ctx.stroke();
+  ctx.font = 'bold 30px "Trebuchet MS", Verdana, Arial, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#3a1c71';
+  ctx.fillText('×2', c, c + 2);
+  tex.refresh();
+}
+
 function createOrb(scene, g) {
   g.clear();
   g.fillStyle(0x9e0e2f, 1);
@@ -282,5 +306,6 @@ export function createTextures(scene) {
   createChestOpen(scene, g);
   createDeadline(scene, g);
   createOrb(scene, g);
+  createBait(scene);
   g.destroy();
 }
