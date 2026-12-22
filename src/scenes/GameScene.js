@@ -91,6 +91,7 @@ export default class GameScene extends Phaser.Scene {
     // Difficulty for this run comes from the run director (or the fallback).
     const cfg = clampConfig(data && data.config);
     this.director = cfg;
+    this.aiSource = cfg.ai_source;
     this.enemySpeedMul = cfg.enemy_speed;
     this.chestCount = cfg.chest_count;
     this.reinforceEvery = Math.round(REINFORCE_BASE_MS / cfg.spawn_rate);
@@ -1297,6 +1298,10 @@ export default class GameScene extends Phaser.Scene {
     requestDirector(summary).then((cfg) => {
       if (token !== this.runToken) return;
       this.nextConfig = cfg;
+      this.aiSource = cfg.ai_source;
+      if (this.directorLabel && this.directorLabel.active) {
+        this.directorLabel.setText(cfg.ai_source === 'groq' ? 'RUN DIRECTOR  ·  LIVE AI (GROQ)' : 'RUN DIRECTOR  ·  FALLBACK');
+      }
       if (this.tauntText && this.tauntText.active) {
         this.tauntText.setText(`“${cfg.taunt}”`);
         const every = ((REINFORCE_BASE_MS / cfg.spawn_rate) / 1000).toFixed(1);
@@ -1461,7 +1466,7 @@ export default class GameScene extends Phaser.Scene {
     this.add.rectangle(VIEW_W / 2, 400, 620, 1, accent, 0.2).setScrollFactor(0).setDepth(152);
 
     // Run director: taunt and the next run's settings.
-    this.add
+    this.directorLabel = this.add
       .text(VIEW_W / 2, 416, 'RUN DIRECTOR', {
         fontFamily: FONT,
         fontSize: '13px',

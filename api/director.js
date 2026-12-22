@@ -1,5 +1,8 @@
 const GROQ_URL = process.env.GROQ_API_URL || 'https://api.groq.com/openai/v1/chat/completions';
-const GROQ_MODEL = process.env.GROQ_MODEL || 'llama-3.1-8b-instant';
+// The old default (llama-3.1-8b-instant) was removed by Groq and now returns 404.
+// GROQ_MODEL can still override this, but a removed model falls back to DEFAULT_MODEL once.
+const DEFAULT_MODEL = 'openai/gpt-oss-20b';
+const GROQ_MODEL = process.env.GROQ_MODEL || DEFAULT_MODEL;
 const TIMEOUT_MS = 2000;
 const TAUNT_MAX = 90;
 
@@ -25,8 +28,13 @@ const SYSTEM_PROMPT = [
   'spawn_rate: number from 0.5 to 1.75 (higher means extra enemies arrive faster during the run).',
   'chest_count: integer from 1 to 4 (temptation chests in the next run).',
   'taunt: a short playful mocking line to the player, under 90 characters. No slurs, no hate, no threats of real harm.',
-  'Make the next run harder if the player did well (high score, little damage, fast win).',
-  'Make it easier if the player struggled (low score, lots of damage, quick loss).',
+  'Difficulty rules:',
+  'If outcome is victory, or crystals_collected is 3 or more: make the next run harder.',
+  'Harder means enemy_speed 1.2 to 1.5, spawn_rate 1.25 to 1.75, chest_count 3 or 4.',
+  'If outcome is knockout or timeout, or damage_taken is 2 or more, or crystals_collected is 1 or less: make the next run easier.',
+  'Easier means enemy_speed 0.75 to 0.95, spawn_rate 0.5 to 0.8, chest_count 1 or 2.',
+  'A high bait_taken value means the player was reckless. Mention it in the taunt.',
+  'Never ignore the outcome: a loss must never make the next run harder.',
 ].join(' ');
 
 function toNumber(value, fallback) {
@@ -68,6 +76,8 @@ function cleanSummary(body) {
     damage_taken: Math.round(num(b.damage_taken, 100)),
     chests_opened: Math.round(num(b.chests_opened, 20)),
     crystals_collected: Math.round(num(b.crystals_collected, 10)),
+    bait_taken: Math.round(num(b.bait_taken, 100)),
+    score: Math.round(num(b.score, 1000000)),
     outcome: typeof b.outcome === 'string' ? b.outcome.slice(0, 20) : 'unknown',
   };
 }
@@ -100,10 +110,55 @@ async function readBody(req) {
   });
 }
 
-async function callGroq(summary, apiKey) {
+// Reads the first JSON object from text. Models sometimes wrap JSON in code fences.
+function parseJsonObject(text) {
+  if (typeof text !== 'string') return null;
+  const s = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+  try {
+    const obj = JSON.parse(s);
+    if (obj && typeof obj === 'object' && !Array.isArray(obj)) return obj;
+  } catch (e) {
+    // Try the first {...} block below.
+  }
+  const m = s.match(/\{[\s\S]*\}/);
+  if (m) {
+    try {
+      const obj = JSON.parse(m[0]);
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) return obj;
+    } catch (e) {
+      // Not valid JSON.
+    }
+  }
+  return null;
+}
+
+// Logs a short, safe error. Never log the API key, headers or full response text.
+function describeGroqError(status, code, message) {
+  return {
+    status: status || 0,
+    code: String(code || '').slice(0, 40),
+    message: String(message || '').replace(/\s+/g, ' ').slice(0, 140),
+  };
+}
+
+async function callGroq(summary, apiKey, model) {
+  const started = Date.now();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {
+    const body = {
+      model,
+      temperature: 0.8,
+      max_tokens: 600,
+      response_format: { type: 'json_object' },
+      messages: [
+        { role: 'system', content: SYSTEM_PROMPT },
+        { role: 'user', content: `Run summary: ${JSON.stringify(summary)}` },
+      ],
+    };
+    // gpt-oss models spend tokens on reasoning. Low effort keeps the reply fast and inside max_tokens.
+    if (/^openai\/gpt-oss/i.test(model)) body.reasoning_effort = 'low';
+
     const response = await fetch(GROQ_URL, {
       method: 'POST',
       signal: controller.signal,
@@ -111,25 +166,44 @@ async function callGroq(summary, apiKey) {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${apiKey}`,
       },
-      body: JSON.stringify({
-        model: GROQ_MODEL,
-        temperature: 0.8,
-        max_tokens: 220,
-        response_format: { type: 'json_object' },
-        messages: [
-          { role: 'system', content: SYSTEM_PROMPT },
-          { role: 'user', content: `Run summary: ${JSON.stringify(summary)}` },
-        ],
-      }),
+      body: JSON.stringify(body),
     });
-    if (!response.ok) return null;
+    const ms = Date.now() - started;
+
+    if (!response.ok) {
+      let code = '';
+      let message = '';
+      try {
+        const errData = await response.json();
+        const err = errData && errData.error;
+        if (err) {
+          code = err.code || err.type || '';
+          message = err.message || '';
+        }
+      } catch (e) {
+        // Error body was not JSON. The status code is enough.
+      }
+      return { ok: false, model, ms, ...describeGroqError(response.status, code, message) };
+    }
+
     const data = await response.json();
-    const content = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
-    if (typeof content !== 'string') return null;
-    return JSON.parse(content);
+    const content =
+      data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
+    const parsed = parseJsonObject(content);
+    if (!parsed) {
+      return { ok: false, model, ms, status: response.status, code: 'bad_json', message: 'Reply was not a JSON object' };
+    }
+    return { ok: true, model, ms, raw: parsed };
   } catch (e) {
-    // Network error, rate limit, timeout or bad JSON: fall back.
-    return null;
+    const timeout = e && e.name === 'AbortError';
+    return {
+      ok: false,
+      model,
+      ms: Date.now() - started,
+      status: 0,
+      code: timeout ? 'timeout' : 'network_error',
+      message: timeout ? `No reply inside ${TIMEOUT_MS} ms` : String((e && e.message) || e),
+    };
   } finally {
     clearTimeout(timer);
   }
@@ -145,14 +219,58 @@ export default async function handler(req, res) {
     return;
   }
 
+  const started = Date.now();
   const summary = cleanSummary(await readBody(req));
   const apiKey = process.env.GROQ_API_KEY;
 
   let raw = null;
-  if (apiKey) raw = await callGroq(summary, apiKey);
+  let aiSource = 'fallback';
+  let modelUsed = null;
+  let failure = null;
 
-  // Always answer with a valid, clamped config.
+  if (!apiKey) {
+    // Safe log: only says the key is missing. It never prints any key value.
+    console.warn('[director] GROQ_API_KEY is not set; using fallback');
+  } else {
+    let attempt = await callGroq(summary, apiKey, GROQ_MODEL);
+    // If GROQ_MODEL points at a removed model, try the current default once.
+    if (!attempt.ok && attempt.status === 404 && attempt.code === 'model_not_found' && GROQ_MODEL !== DEFAULT_MODEL) {
+      console.warn(
+        '[director] groq model unavailable; retrying with default model',
+        JSON.stringify({ model: GROQ_MODEL, fallback_model: DEFAULT_MODEL })
+      );
+      attempt = await callGroq(summary, apiKey, DEFAULT_MODEL);
+    }
+    if (attempt.ok) {
+      raw = attempt.raw;
+      aiSource = 'groq';
+      modelUsed = attempt.model;
+      console.log(
+        '[director] groq ok',
+        JSON.stringify({ model: modelUsed, ms: attempt.ms, outcome: summary.outcome })
+      );
+    } else {
+      failure = attempt;
+      console.warn(
+        '[director] groq failed; using fallback',
+        JSON.stringify(attempt)
+      );
+    }
+  }
+
+  // Always answer with a valid, clamped config. ai_source tells the client where it came from.
   const config = clampConfig(raw || FALLBACK);
+  config.ai_source = aiSource;
   res.statusCode = 200;
+  console.log(
+    '[director] response',
+    JSON.stringify({
+      ai_source: aiSource,
+      model: modelUsed,
+      total_ms: Date.now() - started,
+      has_key: Boolean(apiKey),
+      failure: failure ? { status: failure.status, code: failure.code } : null,
+    })
+  );
   res.end(JSON.stringify(config));
 }

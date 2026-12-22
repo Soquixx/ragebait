@@ -23,7 +23,9 @@ export default defineConfig(({ mode }) => {
   // Make the server-only GROQ_API_KEY from .env visible to the local function.
   // It is not VITE_ prefixed, so Vite never puts it in the client bundle.
   const env = loadEnv(mode, process.cwd(), '');
-  if (env.GROQ_API_KEY && !process.env.GROQ_API_KEY) process.env.GROQ_API_KEY = env.GROQ_API_KEY;
+  for (const key of ['GROQ_API_KEY', 'GROQ_MODEL', 'GROQ_API_URL']) {
+    if (env[key] && !process.env[key]) process.env[key] = env[key];
+  }
 
   return {
     plugins: [directorDevApi()],

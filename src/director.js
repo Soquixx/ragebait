@@ -7,6 +7,7 @@ export const FALLBACK_CONFIG = Object.freeze({
   spawn_rate: 1,
   chest_count: 2,
   taunt: 'Back for more? The Deadline is still laughing.',
+  ai_source: 'fallback',
 });
 
 const TIMEOUT_MS = 2000;
@@ -46,6 +47,8 @@ export function clampConfig(raw) {
   }
   if (taunt.length > TAUNT_MAX) taunt = taunt.slice(0, TAUNT_MAX).trim();
   out.taunt = taunt || FALLBACK_CONFIG.taunt;
+  // Keep the source from the server so the UI can show AI versus fallback.
+  out.ai_source = src.ai_source === 'groq' ? 'groq' : 'fallback';
 
   return out;
 }
